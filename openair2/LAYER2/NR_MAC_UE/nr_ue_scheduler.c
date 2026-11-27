@@ -1062,12 +1062,17 @@ void nr_ue_aperiodic_srs_scheduling(NR_UE_MAC_INST_t *mac, long resource_trigger
   int scs = mac->current_UL_BWP->scs;
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, scs);
   const int effective_slot_offset = slot_offset + ntn_ue_koffset;
-  AssertFatal(effective_slot_offset > GET_DURATION_RX_TO_TX(mac, scs),
-              "gNB triggered aperiodic SRS %d slots after the DCI, not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-              effective_slot_offset,
-              GET_DURATION_RX_TO_TX(mac, scs),
-              GET_DURATION_RX_TO_TX(mac, scs),
-              mac->rx2tx_capability);
+  if (effective_slot_offset < GET_DURATION_RX_TO_TX(mac, scs)) {
+    LOG_E(NR_MAC,
+          "%d.%d aperiodic SRS triggered %d slots after the DCI, earlier than the UE RX-to-TX time (%ld slots), skipping it. " RX_TO_TX_HINT,
+          frame,
+          slot,
+          effective_slot_offset,
+          GET_DURATION_RX_TO_TX(mac, scs),
+          GET_DURATION_RX_TO_TX(mac, scs),
+          mac->rx2tx_capability);
+    return;
+  }
   int n_slots_frame = mac->frame_structure.numb_slots_frame;
   int sched_slot = (slot + effective_slot_offset) % n_slots_frame;
   if (!is_ul_slot(sched_slot, &mac->frame_structure)) {
