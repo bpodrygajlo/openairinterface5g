@@ -333,7 +333,8 @@ to adjust the tx/rx gains based on the UEs position from the RU/gNB. To
 manipulate the gains you can use the below options:
 
 - `--ue-rxgain x`: set UE RX gain.
-- `--ue-txgain x`: set UE TX gain.
+- `--ue-txgain x`: TX attenuation in dB below the maximum TX gain of the device
+  (default 0 = maximum TX gain); a higher value lowers the TX power.
 - `-A 50`: apply a command-line sample advance of 50 samples to compensate RF
   timing offset.
 
