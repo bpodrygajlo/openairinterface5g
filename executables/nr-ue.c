@@ -229,6 +229,7 @@ static void UE_synch(void *arg) {
         + round((float)((ret.rx_offset * 2) % fp->samples_per_subframe) / fp->samples_per_slot0);
 
     UE->freq_offset = freq_offset - UE->dl_Doppler_shift;
+    nr_trs_cfo_filter_reset(&UE->trs_cfo_filter);
     // Restart continuous tracking from the newly acquired frequency estimate.
     if (get_nrUE_params()->cont_fo_comp)
       UE->freq_off_acc = 0.0;
@@ -837,22 +838,25 @@ static inline int get_readBlockSize(uint16_t slot, const NR_DL_FRAME_PARMS *fp)
   return rem_samples + next_slot_first_symbol;
 }
 
-void trs_freq_correction(PHY_VARS_NR_UE *ue, int cfo)
+void trs_freq_correction(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, int cfo)
 {
+  if (abs(cfo) > TRS_CFO_THRESH)
+    LOG_I(PHY, "CFO estimated (%d) from TRS exceeded threshold (%d)\n", cfo, TRS_CFO_THRESH);
+  const uint64_t frame = (uint64_t)proc->hfn_rx * MAX_FRAME_NUMBER + proc->frame_rx;
+  const int correction = nr_trs_cfo_filter(&ue->trs_cfo_filter, frame, cfo);
+  if (correction == 0)
+    return;
   // FD-UE: the Low-PHY owns the radio (shared by every instance); no retuning.
   if (ue->fd_ifdevice) {
-    if (abs(cfo) > TRS_CFO_THRESH)
-      LOG_W(PHY, "CFO estimated (%d) from TRS exceeded threshold (%d), not corrected in FD-UE mode\n", cfo, TRS_CFO_THRESH);
+    LOG_W(PHY, "CFO %d Hz confirmed by TRS, not corrected in FD-UE mode\n", correction);
     return;
   }
-  if (abs(cfo) > TRS_CFO_THRESH) {
-    LOG_A(PHY, "CFO estimated (%d) from TRS exceeded threshold (%d). Adjusting radio CF\n", cfo, TRS_CFO_THRESH);
-    ue->freq_offset += cfo;
-    uint64_t dl_carrier;
-    uint64_t ul_carrier;
-    nr_get_carrier_frequencies(ue, &dl_carrier, &ul_carrier);
-    nrue_ru_set_freq(ue, ul_carrier, dl_carrier, ue->freq_offset);
-  }
+  LOG_A(PHY, "CFO %d Hz confirmed by %d TRS estimates. Adjusting radio CF\n", correction, TRS_CFO_CONFIRM);
+  ue->freq_offset += correction;
+  // Retune relative to the current frequency, as the sync does
+  uint64_t dl_carrier, ul_carrier;
+  nrue_ru_get_freq(ue, &ul_carrier, &dl_carrier, 0);
+  nrue_ru_set_freq(ue, ul_carrier, dl_carrier, correction);
 }
 
 /* Parse --actor-affinity into cores[]. Returns number of cores. Empty/NULL -> 0. */

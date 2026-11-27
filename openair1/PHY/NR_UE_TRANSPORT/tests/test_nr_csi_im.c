@@ -25,7 +25,7 @@ void nr_fill_rx_indication(fapi_nr_rx_indication_t *rx_ind,
   AssertFatal(false, "Unexpected RX indication in CSI-IM test\n");
 }
 
-void trs_freq_correction(PHY_VARS_NR_UE *ue, int cfo)
+void trs_freq_correction(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, int cfo)
 {
   AssertFatal(false, "Unexpected frequency correction in CSI-IM test\n");
 }

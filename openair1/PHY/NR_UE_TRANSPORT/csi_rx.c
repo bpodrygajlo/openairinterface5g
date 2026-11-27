@@ -1320,7 +1320,7 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
   }
 
   if (!ue->cont_fo_comp && do_trs_est && csirs_config_pdu->last_trs_slot) {
-    trs_freq_correction(ue, trs_cfo);
+    trs_freq_correction(ue, proc, trs_cfo);
   }
 
   // Send CSI measurements to MAC

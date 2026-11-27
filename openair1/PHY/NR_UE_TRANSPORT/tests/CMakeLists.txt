@@ -6,3 +6,7 @@ target_link_libraries(test_nr_csi_im PRIVATE
   ds minimal_lib m)
 add_dependencies(tests test_nr_csi_im)
 add_test(NAME test_nr_csi_im COMMAND test_nr_csi_im)
+
+add_executable(test_nr_trs_cfo_filter test_nr_trs_cfo_filter.c)
+add_dependencies(tests test_nr_trs_cfo_filter)
+add_test(NAME test_nr_trs_cfo_filter COMMAND test_nr_trs_cfo_filter)

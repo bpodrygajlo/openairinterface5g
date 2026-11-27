@@ -52,8 +52,6 @@
 
 // CSI for tracking can have up to 2 resources per slot
 #define MAX_CSI_RES_SLOT 2
-// Threshold to change radio frequency
-#define TRS_CFO_THRESH 500
 
 #include "impl_defs_nr.h"
 // This is for ULSCH RX structures used for Sidelink
@@ -64,6 +62,7 @@
 #include "PHY/TOOLS/tools_defs.h"
 #include "common/platform_types.h"
 #include "NR_UE_TRANSPORT/nr_transport_ue.h"
+#include "NR_UE_TRANSPORT/nr_trs_cfo_filter.h"
 #include "openair1/PHY/defs_common.h"
 
 #if defined(UPGRADE_RAT_NR)
@@ -411,6 +410,7 @@ typedef struct PHY_VARS_NR_UE_s {
   int cont_fo_comp; /// flag enabling the continuous frequency offset estimation and compensation
   double freq_offset; /// currently compensated DL frequency offset (without dl_Doppler_shift)
   double freq_off_acc; /// accumulated DL frequency error (for PI controller)
+  nr_trs_cfo_filter_t trs_cfo_filter; /// TRS CFO estimates not yet acted upon
   double dl_Doppler_shift; /// calculated DL Doppler shift
   double ul_Doppler_shift; /// calculated UL Doppler shift
   int disable_blind_search; /// flag disabling the blind search for UE searches by neighboring cells
