@@ -3481,6 +3481,15 @@ void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t f
 
           if (!is_periodic_occasion(frame, slot, n_slots_frame, period, offset))
             continue;
+          if (csires->bwp_Id != dl_bwp->bwp_id) {
+            LOG_W(NR_MAC,
+                  "UE %04x: CSI-RS BWP %ld doesn't match current DL BWP %ld, skipping\n",
+                  UE->rnti,
+                  csires->bwp_Id,
+                  dl_bwp->bwp_id);
+            continue;
+          }
+
           const long res_id = nzpcsi->nzp_CSI_RS_ResourceId;
           if (res_id >= NR_maxNrofNZP_CSI_RS_Resources || resource_sent[csires->bwp_Id][res_id])
             continue;
