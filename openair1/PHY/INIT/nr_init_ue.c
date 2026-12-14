@@ -249,6 +249,8 @@ int init_nr_ue_signal(PHY_VARS_NR_UE *ue, int nb_connected_gNB)
   // DLSCH
   for (int gNB_id = 0; gNB_id < ue->n_connected_gNB; gNB_id++) {
     prach_vars[gNB_id] = malloc16_clear(sizeof(NR_UE_PRACH));
+    for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
+      prach_vars[gNB_id]->tx_frame[s] = -1;
 
     // ceil((NB_RB*8(max allocation per RB)*2(QPSK))/32)
     ue->nr_csi_info = malloc16_clear(sizeof(nr_csi_info_t));
@@ -337,6 +339,9 @@ void term_nr_ue_signal(PHY_VARS_NR_UE *ue)
     free_and_zero(ue->nr_csi_info->csi_rs_generated_signal);
     free_and_zero(ue->nr_csi_info);
 
+    nr_ue_prach_reset(ue->prach_vars[gNB_id]);
+    free_and_zero(ue->prach_vars[gNB_id]->wf.bins);
+    free_and_zero(ue->prach_vars[gNB_id]->wf.body);
     free_and_zero(ue->prach_vars[gNB_id]);
   }
 

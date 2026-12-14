@@ -467,11 +467,24 @@ void processSlotTX(void *arg)
         UE->if_inst->ul_indication(&ul_indication);
         stop_meas(&UE->ue_ul_indication_stats);
       }
-      dynamic_barrier_join(rxtxD->next_barrier);
+      // the first PRACH slot also fills the TX buffer of the next ones: they wait for it
+      const bool prach = UE->prach_vars[0]->tx_frame[proc->nr_slot_tx] == proc->frame_tx;
+      if (!prach)
+        dynamic_barrier_join(rxtxD->next_barrier);
 
       transmit = phy_procedures_nrUE_TX(UE, proc, &phy_data, txp);
+      if (prach)
+        dynamic_barrier_join(rxtxD->next_barrier);
     }
   } else {
+    // MAC prepares PRACH ahead of its slot, which can come after DL slots: tell it of every slot
+    if (UE->sl_mode != SL_MODE2_SUPPORTED && UE->if_inst != NULL && UE->if_inst->ul_indication != NULL) {
+      nr_uplink_indication_t ul_indication = {.module_id = UE->Mod_id,
+                                              .frame = proc->frame_tx,
+                                              .slot = proc->nr_slot_tx,
+                                              .phy_data = &phy_data};
+      UE->if_inst->ul_indication(&ul_indication);
+    }
     dynamic_barrier_join(rxtxD->next_barrier);
     transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
   }
@@ -523,6 +536,7 @@ static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE, Actor_t *dl_actors, Acto
   if (UE->synch_request.received_synch_request == 1) {
     // Finish old-cell jobs before changing their radio configuration or HARQ state.
     flush_ue_actors(UE, dl_actors, ul_actors);
+    nr_ue_prach_reset(UE->prach_vars[0]);
 
     // if upper layers signal BW scan we do as instructed by command line parameter
     // if upper layers disable BW scan we set it to false

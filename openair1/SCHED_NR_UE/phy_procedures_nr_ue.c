@@ -362,8 +362,8 @@ bool phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, n
   LOG_D(PHY, "Sending Uplink data \n");
 
   // Don't do OFDM Mod if txdata contains prach
-  const NR_UE_PRACH *prach_var = ue->prach_vars[proc->gNB_id];
-  const bool prach = prach_var->active; // nr_ue_prach_procedures() clears it in the last PRACH slot
+  NR_UE_PRACH *prach_var = ue->prach_vars[proc->gNB_id];
+  const bool prach = prach_var->tx_frame[slot_tx] == frame_tx;
   bool symbol_used = false;
   for (int s = 0; s < NR_SYMBOLS_PER_SLOT; s++)
     symbol_used |= was_symbol_used[s];
@@ -394,7 +394,10 @@ bool phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, n
     stop_meas_nr_ue_phy(ue, OFDM_MOD_STATS);
   }
 
-  nr_ue_prach_procedures(ue, proc, txp);
+  if (prach) {
+    nr_ue_prach_procedures(ue, proc, txp);
+    prach_var->tx_frame[slot_tx] = -1;
+  }
 
   LOG_D(PHY, "****** end TX-Chain for AbsSubframe %d.%d ******\n", proc->frame_tx, proc->nr_slot_tx);
 
@@ -1426,60 +1429,33 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 }
 
 // TODO: Actuate the MAC-requested PRACH power after defining a calibrated dBm-to-waveform/radio mapping.
+// The preamble was prepared on the thread pool when the PDU arrived, slots ahead: put it in the TX buffer.
 static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, c16_t **txData)
 {
-  int gNB_id = proc->gNB_id;
-  int frame_tx = proc->frame_tx, nr_slot_tx = proc->nr_slot_tx, generated_prach_power;
-  uint8_t mod_id = ue->Mod_id;
+  const int frame_tx = proc->frame_tx, nr_slot_tx = proc->nr_slot_tx;
+  NR_UE_PRACH *prach_var = ue->prach_vars[proc->gNB_id];
+  const fapi_nr_ul_config_prach_pdu *prach_pdu = &prach_var->prach_pdu;
+  // For L839, the following slots are also filled in the first slot.
+  if (prach_pdu->prach_slot != nr_slot_tx)
+    return;
 
-  NR_UE_PRACH *prach_var = ue->prach_vars[gNB_id];
-  if (prach_var->active) {
-    fapi_nr_ul_config_prach_pdu *prach_pdu = &prach_var->prach_pdu;
-    // Generate PRACH in first slot. For L839, the following slots are also filled in this slot.
-    if (prach_pdu->prach_slot == nr_slot_tx) {
-      ue->tx_power_dBm[nr_slot_tx] = prach_pdu->prach_tx_power;
-      const int16_t tx_amp = AMP;
-
-      LOG_D(PHY,
-            "In %s: [UE %d][RAPROC][%d.%d]: Generating PRACH Msg1 (preamble %d, requested TX power %d dBm, digital "
-            "amplitude %d)\n",
-            __FUNCTION__,
-            mod_id,
-            frame_tx,
-            nr_slot_tx,
-            prach_pdu->ra_PreambleIndex,
-            ue->tx_power_dBm[nr_slot_tx],
-            tx_amp);
-
-      start_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
-      generated_prach_power = generate_nr_prach(ue, gNB_id, frame_tx, nr_slot_tx, tx_amp, txData);
-      stop_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
-      if (cpumeas(CPUMEAS_GETSTATE)) {
-        LOG_D(PHY,
-              "[SFN %d.%d] PRACH Proc %5.2f\n",
-              proc->frame_tx,
-              proc->nr_slot_tx,
-              ue->phy_cpu_stats.cpu_time_stats[PRACH_GEN_STATS].p_time / (1000.0));
-      }
-
-      LOG_D(PHY,
-            "In %s: [UE %d][RAPROC][%d.%d]: Generated PRACH Msg1 (requested TX power %d dBm, digital amplitude %d, "
-            "digital power %d dB)\n",
-            __FUNCTION__,
-            mod_id,
-            frame_tx,
-            nr_slot_tx,
-            ue->tx_power_dBm[nr_slot_tx],
-            tx_amp,
-            dB_fixed(generated_prach_power));
-
-      // set duration of prach slots so we know when to skip OFDM modulation
-      const int prach_format = ue->prach_vars[gNB_id]->prach_pdu.prach_format;
-      const int prach_slots = (prach_format < 4) ? get_long_prach_dur(prach_format, ue->frame_parms.numerology_index) : 1;
-      prach_var->num_prach_slots = prach_slots;
-    }
-
-    // set as inactive in the last slot
-    prach_var->active = !(nr_slot_tx == (prach_pdu->prach_slot + prach_var->num_prach_slots - 1));
+  start_meas_nr_ue_phy(ue, PRACH_TX_STATS);
+  if (!nr_ue_prach_take(prach_var)) {
+    stop_meas_nr_ue_phy(ue, PRACH_TX_STATS);
+    return;
   }
+  ue->tx_power_dBm[nr_slot_tx] = prach_pdu->prach_tx_power;
+  nr_prach_transmit(ue, &prach_var->wf, frame_tx, nr_slot_tx, txData);
+  stop_meas_nr_ue_phy(ue, PRACH_TX_STATS);
+
+  LOG_D(PHY,
+        "[UE %d][RAPROC][%d.%d]: Sent PRACH Msg1 (preamble %d, requested TX power %d dBm, digital amplitude %d, digital power %d "
+        "dB)\n",
+        ue->Mod_id,
+        frame_tx,
+        nr_slot_tx,
+        prach_pdu->ra_PreambleIndex,
+        ue->tx_power_dBm[nr_slot_tx],
+        AMP,
+        dB_fixed(prach_var->wf.energy));
 }

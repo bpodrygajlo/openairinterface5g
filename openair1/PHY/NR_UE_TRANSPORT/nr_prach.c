@@ -14,6 +14,7 @@
 #include "PHY/nr_phy_common/inc/nr_prach.h"
 #include "common/utils/LOG/log.h"
 #include "T.h"
+#include "executables/nr-uesoftmodem.h"
 
 //#define NR_PRACH_DEBUG 1
 
@@ -24,11 +25,29 @@
 // - idft for short sequence assumes we are transmitting starting in symbol 0 of a PRACH slot
 // - Assumes that PRACH SCS is same as PUSCH SCS @ 30 kHz, take values for formats 0-2 and adjust for others below
 // - Preamble index different from 0 is not detected by gNB
-int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData)
+static void prach_reserve(nr_ue_prach_waveform_t *wf, int dftlen)
+{
+  if (wf->capacity >= dftlen)
+    return;
+  free(wf->bins);
+  free(wf->body);
+  wf->bins = malloc16(dftlen * sizeof(*wf->bins));
+  wf->body = malloc16(dftlen * sizeof(*wf->body));
+  AssertFatal(wf->bins && wf->body, "out of memory for a PRACH of %d samples\n", dftlen);
+  wf->capacity = dftlen;
+}
+
+/* Build the preamble of prach_pdu for its first slot, without touching the TX buffer: frequency bins, and with a
+ * time-domain radio their IDFT. Returns the digital power of the preamble. */
+int32_t nr_prach_prepare(PHY_VARS_NR_UE *ue,
+                         const fapi_nr_ul_config_prach_pdu *prach_pdu,
+                         int frame,
+                         int16_t tx_amp,
+                         nr_ue_prach_waveform_t *wf)
 {
   NR_DL_FRAME_PARMS *fp=&ue->frame_parms;
   fapi_nr_config_request_t *nrUE_config = &ue->nrUE_config;
-  fapi_nr_ul_config_prach_pdu *prach_pdu = &ue->prach_vars[gNB_id]->prach_pdu;
+  const int slot = prach_pdu->prach_slot;
 
   const int fd_occasion = prach_pdu->num_ra;
   fapi_nr_num_prach_fd_occasions_t *occ = nrUE_config->prach_config.num_prach_fd_occasions_list + fd_occasion;
@@ -44,7 +63,7 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
   int k = 12 * n_ra_prb - 6 * fp->N_RB_UL;
   const int prachStartSymbol = prach_pdu->prach_start_symbol;
 
-  LOG_D(PHY,"Generate NR PRACH %d.%d\n", frame, slot);
+  LOG_D(PHY, "Prepare NR PRACH %d.%d\n", frame, slot);
 
   if (nrUE_config->prach_config.root_seq_computed == 0) {
     compute_nr_prach_seq(nrUE_config->prach_config.prach_sequence_length,
@@ -304,52 +323,123 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
   LOG_M("X_u.m", "X_u", (int16_t *)ue->X_u[preamble_offset - first_nonzero_root_idx], N_ZC, 1, 1);
 #endif
 
-  c16_t prach[dftlen] __attribute__((aligned(32)));
-  {
-    c16_t prachF[dftlen] __attribute__((aligned(32)));
-    memset(prachF, 0, sizeof(prachF));
-    for (int offset = 0, offset2 = 0; offset < N_ZC; offset++, offset2 += preamble_shift) {
-      if (offset2 >= N_ZC)
-        offset2 -= N_ZC;
-      const c16_t Xu_t = c16xmulConstShift(Xu[offset], tx_amp, 15);
-      const double w = 2 * M_PI * (double)offset2 / N_ZC;
-      const c16_t ru = {.r = (int16_t)(floor(INT16_MAX * cos(w))), .i = (int16_t)(floor(INT16_MAX * sin(w)))};
-      const c16_t p = c16mulShift(Xu_t, ru, 15);
-      prachF[k++] = p;
-      if (k == dftlen)
-        k = 0;
-    }
-
-    if (ue->fd_ifdevice) {
-      ue->fd_ifdevice->write_prach(ue->fd_ifdevice, frame, slot, prachF, dftlen, Ncp, prach_start, repetitions);
-      return 0;
-    }
-
-#if defined(PRACH_WRITE_OUTPUT_DEBUG)
-    LOG_M("prachF.m", "prachF", &prachF[1804], 1024, 1, 1);
-    LOG_M("Xu.m", "Xu", Xu, N_ZC, 1, 1);
-#endif
-
-    /* The TX slots of a PRACH are not OFDM modulated: clear them, or the samples written in this buffer the last time,
-     * often the previous PRACH of this UE in another occasion of the slot, would be transmitted again */
-    const int prach_slots = prach_fmt_id < 4 ? get_long_prach_dur(prach_fmt_id, fp->numerology_index) : 1;
-    int slots_len = 0;
-    for (int s = 0; s < prach_slots; s++)
-      slots_len += get_samples_per_slot((slot + s) % fp->slots_per_frame, fp);
-    for (int aa = 0; aa < fp->nb_antennas_tx; aa++)
-      memset(txData[aa], 0, slots_len * sizeof(*txData[aa]));
-
-    nr_prach_ofdm_mod(prachF, dftlen, Ncp, repetitions, prach, txData[0] + prach_start);
+  prach_reserve(wf, dftlen);
+  c16_t *prachF = wf->bins;
+  memset(prachF, 0, dftlen * sizeof(*prachF));
+  for (int offset = 0, offset2 = 0; offset < N_ZC; offset++, offset2 += preamble_shift) {
+    if (offset2 >= N_ZC)
+      offset2 -= N_ZC;
+    const c16_t Xu_t = c16xmulConstShift(Xu[offset], tx_amp, 15);
+    const double w = 2 * M_PI * (double)offset2 / N_ZC;
+    const c16_t ru = {.r = (int16_t)(floor(INT16_MAX * cos(w))), .i = (int16_t)(floor(INT16_MAX * sin(w)))};
+    const c16_t p = c16mulShift(Xu_t, ru, 15);
+    prachF[k++] = p;
+    if (k == dftlen)
+      k = 0;
   }
 
-#ifdef NR_PRACH_DEBUG
-  LOG_I(PHY,
-        "PRACH [UE %d] N_RB_UL %d prach_start %d, prach_len %d\n",
-        ue->Mod_id,
-        fp->N_RB_UL,
-        prach_start,
-        out - (txData[0] + prach_start));
+#if defined(PRACH_WRITE_OUTPUT_DEBUG)
+  LOG_M("prachF.m", "prachF", &prachF[1804], 1024, 1, 1);
+  LOG_M("Xu.m", "Xu", Xu, N_ZC, 1, 1);
 #endif
 
-  return signal_energy((int *)prach, 256);
+  wf->dftlen = dftlen;
+  wf->Ncp = Ncp;
+  wf->repetitions = repetitions;
+  wf->prach_start = prach_start;
+  wf->prach_slots = prach_fmt_id < 4 ? get_long_prach_dur(prach_fmt_id, fp->numerology_index) : 1;
+  wf->energy = 0;
+  if (!ue->fd_ifdevice) {
+    idft(get_idft(dftlen), (int16_t *)prachF, (int16_t *)wf->body, 1);
+    wf->energy = signal_energy((int *)wf->body, min(256, dftlen));
+  }
+  return wf->energy;
+}
+
+/* Put a prepared preamble in the TX buffer of its first slot, txData. */
+void nr_prach_transmit(PHY_VARS_NR_UE *ue, const nr_ue_prach_waveform_t *wf, int frame, int slot, c16_t **txData)
+{
+  const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  if (ue->fd_ifdevice) {
+    ue->fd_ifdevice->write_prach(ue->fd_ifdevice, frame, slot, wf->bins, wf->dftlen, wf->Ncp, wf->prach_start, wf->repetitions);
+    return;
+  }
+
+  /* The TX slots of a PRACH are not OFDM modulated: clear them, or the samples written in this buffer the last time,
+   * often the previous PRACH of this UE in another occasion of the slot, would be transmitted again */
+  int slots_len = 0;
+  for (int s = 0; s < wf->prach_slots; s++)
+    slots_len += get_samples_per_slot((slot + s) % fp->slots_per_frame, fp);
+  // antenna 0 is cleared only around the preamble
+  const int prach_end = wf->prach_start + wf->Ncp + wf->repetitions * wf->dftlen;
+  AssertFatal(prach_end <= slots_len, "PRACH of %d samples does not fit its %d slots\n", prach_end, wf->prach_slots);
+  memset(txData[0], 0, wf->prach_start * sizeof(*txData[0]));
+  memset(txData[0] + prach_end, 0, (slots_len - prach_end) * sizeof(*txData[0]));
+  for (int aa = 1; aa < fp->nb_antennas_tx; aa++)
+    memset(txData[aa], 0, slots_len * sizeof(*txData[aa]));
+
+  nr_prach_copy_body(wf->body, wf->dftlen, wf->Ncp, wf->repetitions, txData[0] + wf->prach_start);
+}
+
+int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData)
+{
+  nr_ue_prach_waveform_t wf = {0};
+  fapi_nr_ul_config_prach_pdu pdu = ue->prach_vars[gNB_id]->prach_pdu;
+  pdu.prach_slot = slot;
+  const int32_t energy = nr_prach_prepare(ue, &pdu, frame, tx_amp, &wf);
+  nr_prach_transmit(ue, &wf, frame, slot, txData);
+  free(wf.bins);
+  free(wf.body);
+  return energy;
+}
+
+bool nr_ue_prach_take(NR_UE_PRACH *prach)
+{
+  if (!__atomic_exchange_n(&prach->job_pending, false, __ATOMIC_ACQ_REL))
+    return false;
+  join_task_ans(&prach->ready);
+  return true;
+}
+
+void nr_ue_prach_reset(NR_UE_PRACH *prach)
+{
+  nr_ue_prach_take(prach);
+  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
+    prach->tx_frame[s] = -1;
+}
+
+static void nr_ue_prach_job(void *arg)
+{
+  PHY_VARS_NR_UE *ue = arg;
+  NR_UE_PRACH *prach = ue->prach_vars[0];
+  start_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
+  nr_prach_prepare(ue, &prach->prach_pdu, prach->frame, AMP, &prach->wf);
+  stop_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
+  completed_task_ans(&prach->ready);
+}
+
+void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_prach_pdu *pdu)
+{
+  NR_UE_PRACH *prach = ue->prach_vars[0];
+  const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  if (nr_ue_prach_take(prach))
+    LOG_W(PHY,
+          "PRACH of %d.%d not sent (its TX slot did not come), replaced by %d.%d\n",
+          prach->frame,
+          prach->prach_pdu.prach_slot,
+          frame,
+          pdu->prach_slot);
+  // also the slots of a previous long PRACH that did not come: they would be taken for PRACH slots 1024 frames later
+  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
+    prach->tx_frame[s] = -1;
+  prach->prach_pdu = *pdu;
+  prach->frame = frame;
+  const int prach_slots = pdu->prach_format < 4 ? get_long_prach_dur(pdu->prach_format, fp->numerology_index) : 1;
+  for (int s = 0; s < prach_slots; s++) {
+    const int slot = pdu->prach_slot + s;
+    prach->tx_frame[slot % fp->slots_per_frame] = (frame + slot / fp->slots_per_frame) % MAX_FRAME_NUMBER;
+  }
+  init_task_ans(&prach->ready, 1);
+  __atomic_store_n(&prach->job_pending, true, __ATOMIC_RELEASE);
+  pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = nr_ue_prach_job, .args = ue});
 }

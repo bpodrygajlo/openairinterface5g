@@ -1660,11 +1660,11 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
 
   if (is_ul_slot(slotP, &mac->frame_structure)) {
     if (slotP == prach_occasion_info->slot) {
-      fapi_nr_ul_config_request_pdu_t *pdu = lockGet_ul_config(mac, frameP, slotP, FAPI_NR_UL_CONFIG_TYPE_PRACH);
-      if (!pdu) {
-        LOG_E(NR_MAC, "Error in PRACH allocation\n");
-        return;
-      }
+      /* Sent ahead of the PRACH slot on its own: the UL config of that slot is still being filled and handed to PHY in its
+       * own slot. */
+      fapi_nr_ul_config_request_t prach_ul_config = {.frame = frameP, .slot = slotP, .number_pdus = 1};
+      fapi_nr_ul_config_request_pdu_t *pdu = &prach_ul_config.ul_config_list[0];
+      pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_PRACH;
 
       int format = prach_occasion_info->format;
       fapi_nr_prach_config_t *prach_config = &mac->phy_config.config_req.prach_config;
@@ -1726,12 +1726,12 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
 
       pdu->prach_config_pdu.ra_PreambleIndex = ra->ra_PreambleIndex;
       pdu->prach_config_pdu.prach_tx_power = get_prach_tx_power(mac);
-      release_ul_config(pdu, false);
-      nr_scheduled_response_t scheduled_response = {.ul_config = mac->ul_config_request + slotP,
-                                                    .mac = mac,
-                                                    .module_id = mac->ue_id};
-      if(mac->if_module != NULL && mac->if_module->scheduled_response != NULL)
+      nr_scheduled_response_t scheduled_response = {.ul_config = &prach_ul_config, .mac = mac, .module_id = mac->ue_id};
+      if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
+        pthread_mutex_init(&prach_ul_config.mutex_ul_config, NULL);
         mac->if_module->scheduled_response(&scheduled_response);
+        pthread_mutex_destroy(&prach_ul_config.mutex_ul_config);
+      }
 
       T(T_UE_PHY_INITIATE_RA_PROCEDURE, T_INT(frameP), T_INT(pdu->prach_config_pdu.prach_slot),
         T_INT(pdu->prach_config_pdu.ra_PreambleIndex), T_INT(pdu->prach_config_pdu.prach_tx_power));
@@ -1755,7 +1755,8 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
           next_slot = temp_slot;
           add_slots++;
         }
-        add_slots += GET_DURATION_RX_TO_TX(mac, mac->current_DL_BWP->scs);
+        // the timer starts now, NR_UE_PRACH_LEAD_SLOTS before the PRACH slot
+        add_slots += GET_DURATION_RX_TO_TX(mac, mac->current_DL_BWP->scs) + NR_UE_PRACH_LEAD_SLOTS;
         nr_timer_setup(&ra->response_window_timer, ra->response_window_setup_time + add_slots, 1);
         nr_timer_start(&ra->response_window_timer);
       } else if (ra->ra_type == RA_2_STEP) {
@@ -1816,7 +1817,8 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
                     "No DL slot matches RA search space %ld monitoring occasion (check TDD / ra-SearchSpace config)\n",
                     ra_SS->searchSpaceId);
 
-        add_slots += GET_DURATION_RX_TO_TX(mac, mac->current_DL_BWP->scs);
+        // the timer starts now, NR_UE_PRACH_LEAD_SLOTS before the PRACH slot
+        add_slots += GET_DURATION_RX_TO_TX(mac, mac->current_DL_BWP->scs) + NR_UE_PRACH_LEAD_SLOTS;
         nr_timer_setup(&ra->response_window_timer, ra->response_window_setup_time + add_slots, 1);
         nr_timer_start(&ra->response_window_timer);
       } else {
@@ -2695,21 +2697,29 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   return true; // success if we got at least one sdu
 }
 
-void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
+void nr_ue_ra_tx_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
 {
-  int cc_id = ul_info->cc_id;
-  frame_t frame_tx = ul_info->frame;
-  slot_t slot_tx = ul_info->slot;
   RA_config_t *ra = &mac->ra;
-
   if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE) {
     init_RA(mac);
     // perform the Random Access Resource selection procedure (see clause 5.1.2 and .2a)
     ra_resource_selection(mac);
   }
 
-  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_GENERATE_PREAMBLE)
-    nr_ue_prach_scheduler(mac, frame_tx, slot_tx);
+  // PHY prepares the preamble from the PDU arrival to the PRACH slot
+  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_GENERATE_PREAMBLE) {
+    const int n_slots_frame = mac->frame_structure.numb_slots_frame;
+    const int slot = slot_tx + NR_UE_PRACH_LEAD_SLOTS;
+    nr_ue_prach_scheduler(mac, (frame_tx + slot / n_slots_frame) % MAX_FRAME_NUMBER, slot % n_slots_frame);
+  }
+}
+
+void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
+{
+  int cc_id = ul_info->cc_id;
+  frame_t frame_tx = ul_info->frame;
+  slot_t slot_tx = ul_info->slot;
+  RA_config_t *ra = &mac->ra;
 
   bool BSRsent = false;
   if (mac->state == UE_CONNECTED) {
