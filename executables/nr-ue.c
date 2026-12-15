@@ -592,6 +592,72 @@ void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE)
   } while (true);
 }
 
+static bool is_dl_rx_slot(const UE_nr_rxtx_proc_t *proc)
+{
+  return proc->rx_slot_type == NR_DOWNLINK_SLOT || proc->rx_slot_type == NR_MIXED_SLOT;
+}
+
+/* Run before the slot samples are read: get the RX slot configuration from MAC */
+void UE_dl_slot_indication(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
+{
+  nr_ue_dequeue_rrc_to_mac_msgs(UE);
+
+  if (UE->if_inst)
+    UE->if_inst->slot_indication(UE->Mod_id, false);
+
+  if (is_dl_rx_slot(proc) && UE->if_inst != NULL && UE->if_inst->dl_indication != NULL) {
+    nr_downlink_indication_t dl_indication = (nr_downlink_indication_t){
+        .gNB_index = proc->gNB_id,
+        .module_id = UE->Mod_id,
+        .cc_id = UE->CC_id,
+        .hfn = proc->hfn_rx,
+        .frame = proc->frame_rx,
+        .slot = proc->nr_slot_rx,
+        .phy_data = phy_data,
+    };
+    UE->if_inst->dl_indication(&dl_indication);
+  }
+}
+
+/* The RX slot can be read in two blocks. Not in sidelink, that reads with its own frame parameters, nor with the IQ
+   recorder and player, that replay the reads block by block */
+static bool split_rx_read(const PHY_VARS_NR_UE *UE)
+{
+  return UE->sl_mode != SL_MODE2_SUPPORTED && !IS_SOFTMODEM_IQPLAYER && !IS_SOFTMODEM_IQRECORDER;
+}
+
+/* Number of samples of the RX read block (which starts at symbol 1) to receive before PDCCH can be decoded */
+static int get_pdcch_readBlockSize(const PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data)
+{
+  const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  if (!split_rx_read(UE) || !is_dl_rx_slot(proc) || phy_data->phy_pdcch_config.nb_search_space == 0)
+    return 0;
+  int first_symb, last_symb;
+  set_first_last_pdcch_symb(&phy_data->phy_pdcch_config, fp->symbols_per_slot, &first_symb, &last_symb);
+  // symbol 0 was read with the previous slot
+  if (last_symb == 0)
+    return 0;
+  return get_samples_symbol_duration(fp, proc->nr_slot_rx, 1, last_symb);
+}
+
+/* Run once the PDCCH symbols are received, before the rest of the slot */
+void UE_pdcch_preprocessing(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, int *tx_wait_for_dlsch, nr_phy_data_t *phy_data)
+{
+  if (!is_dl_rx_slot(proc))
+    return;
+  const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  nr_ue_dlsch_init(phy_data->dlsch, NR_MAX_NB_LAYERS > 4 ? 2 : 1, UE->max_ldpc_iterations);
+  pdcch_processing(UE, proc, phy_data, 0);
+  if (phy_data->dlsch[0].active
+      && (phy_data->dlsch[0].rnti_type == TYPE_C_RNTI_ || phy_data->dlsch[0].rnti_type == TYPE_RA_RNTI_)) {
+    // indicate to tx thread to wait for DLSCH decoding
+    if (phy_data->dlsch_config.k1_feedback) { // if feedback is 0 there is no HARQ associated with this DLSCH
+      const int ack_nack_slot = (proc->nr_slot_rx + phy_data->dlsch_config.k1_feedback) % fp->slots_per_frame;
+      tx_wait_for_dlsch[ack_nack_slot]++;
+    }
+  }
+}
+
 int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
                         const UE_nr_rxtx_proc_t *proc,
                         int *tx_wait_for_dlsch,
@@ -605,38 +671,9 @@ int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
   if (UE->sl_mode == SL_MODE2_SUPPORTED)
     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
 
-  nr_ue_dequeue_rrc_to_mac_msgs(UE);
-
-  if (UE->if_inst)
-    UE->if_inst->slot_indication(UE->Mod_id, false);
-
-  bool dl_slot = false;
-  if (proc->rx_slot_type == NR_DOWNLINK_SLOT || proc->rx_slot_type == NR_MIXED_SLOT) {
-    dl_slot = true;
-    if(UE->if_inst != NULL && UE->if_inst->dl_indication != NULL) {
-      nr_downlink_indication_t dl_indication = (nr_downlink_indication_t){
-          .gNB_index = proc->gNB_id,
-          .module_id = UE->Mod_id,
-          .cc_id = UE->CC_id,
-          .hfn = proc->hfn_rx,
-          .frame = proc->frame_rx,
-          .slot = proc->nr_slot_rx,
-          .phy_data = phy_data,
-      };
-      UE->if_inst->dl_indication(&dl_indication);
-    }
-
-    sampleShift = pbch_processing(UE, proc, phy_data);
-    pdcch_processing(UE, proc, phy_data,0);
-    if (phy_data->dlsch[0].active
-        && (phy_data->dlsch[0].rnti_type == TYPE_C_RNTI_ || phy_data->dlsch[0].rnti_type == TYPE_RA_RNTI_)) {
-      // indicate to tx thread to wait for DLSCH decoding
-      if (phy_data->dlsch_config.k1_feedback) {  // if feedback is 0 there is no HARQ associated with this DLSCH
-        const int ack_nack_slot = (proc->nr_slot_rx + phy_data->dlsch_config.k1_feedback) % fp->slots_per_frame;
-        tx_wait_for_dlsch[ack_nack_slot]++;
-      }
-    }
-  }
+  const bool dl_slot = is_dl_rx_slot(proc);
+  if (dl_slot)
+    sampleShift = pbch_processing(UE, proc);
   if (fp->frame_type == FDD || !dl_slot) {
     // good time to print statistics, we don't have to spend time  to decode DCI
     if (proc->frame_rx % 128 == 0) {
@@ -1253,12 +1290,46 @@ void *UE_thread(void *arg)
       apply_ntn_timing_advance_and_doppler(UE, fp, abs_subframe_tx);
     }
 
+    // RX slot processing. We launch and forget.
+    notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
+    nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
+    /* not zeroing the whole message: 10 KB per slot and per UE are the search space configurations, that the scheduled
+       response writes entirely, up to nb_search_space */
+    curMsgRx->proc = curMsg.proc;
+    curMsgRx->UE = UE;
+    curMsgRx->writeBlockSize = 0;
+    curMsgRx->next_barrier = NULL;
+    curMsgRx->absolute_deadline_us = 0;
+    curMsgRx->ul_actors = NULL;
+    nr_phy_data_t *phy_data_rx = &curMsgRx->phy_data;
+    _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
+    phy_data_rx->phy_pdcch_config.nb_search_space = 0;
+    memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
+    UE_dl_slot_indication(UE, &curMsgRx->proc, phy_data_rx);
+
+    /* Receive the PDCCH symbols first and decode PDCCH while the rest of the slot is received: the DCIs are
+       known about one slot earlier than when the whole slot is read first */
     const int readBlockSize = get_readBlockSize(slot_nr, fp) - iq_shift_to_apply;
+    const int pdcchBlockSize = min(get_pdcch_readBlockSize(UE, &curMsgRx->proc, phy_data_rx), readBlockSize);
     openair0_timestamp_t rx_timestamp;
-    int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, readBlockSize, fp->nb_antennas_rx);
+    if (pdcchBlockSize > 0) {
+      int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, pdcchBlockSize, fp->nb_antennas_rx);
+      AssertFatal(pdcchBlockSize == tmp, "read to rf board failed %d", tmp);
+    }
+    UE_pdcch_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, phy_data_rx);
+    const int restBlockSize = readBlockSize - pdcchBlockSize;
+    if (restBlockSize > 0) {
+      c16_t *rxp_rest[fp->nb_antennas_rx];
+      for (int i = 0; i < fp->nb_antennas_rx; i++)
+        rxp_rest[i] = rxp[i] + pdcchBlockSize;
+      openair0_timestamp_t rest_timestamp;
+      int tmp = nrue_ru_read(UE, &rest_timestamp, (void **)rxp_rest, restBlockSize, fp->nb_antennas_rx);
+      AssertFatal(restBlockSize == tmp, "read to rf board failed %d", tmp);
+      if (pdcchBlockSize == 0)
+        rx_timestamp = rest_timestamp;
+    }
     metadata meta = {.slot =  curMsg.proc.nr_slot_rx, .frame =  curMsg.proc.frame_rx};
     UEscopeCopyWithMetadata(UE, ueTimeDomainSamples, rxp[0] - firstSymSamp, sizeof(c16_t), 1, readBlockSize, 0, &meta);
-    AssertFatal(readBlockSize == tmp, "read to rf board failed %d", tmp);
     struct timespec current_time;
     if (clock_gettime(CLOCK_REALTIME, &current_time)) {
       LOG_E(PHY, "clock_gettime failed\n");
@@ -1308,21 +1379,6 @@ void *UE_thread(void *arg)
     if (curMsg.proc.nr_slot_rx == 0)
       nr_ue_rrc_timer_trigger(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
 
-    // RX slot processing. We launch and forget.
-    notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
-    nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
-    /* not zeroing the whole message: 10 KB per slot and per UE are the search space configurations, that the scheduled
-       response writes entirely, up to nb_search_space */
-    curMsgRx->proc = curMsg.proc;
-    curMsgRx->UE = UE;
-    curMsgRx->writeBlockSize = 0;
-    curMsgRx->next_barrier = NULL;
-    curMsgRx->absolute_deadline_us = 0;
-    curMsgRx->ul_actors = NULL;
-    nr_phy_data_t *phy_data_rx = &curMsgRx->phy_data;
-    _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
-    phy_data_rx->phy_pdcch_config.nb_search_space = 0;
-    memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
     int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
     if (ret != INT_MAX)
       shiftForNextFrame = ret;
