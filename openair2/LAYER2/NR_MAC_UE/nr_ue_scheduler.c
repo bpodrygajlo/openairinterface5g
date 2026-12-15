@@ -1726,6 +1726,8 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
 
       pdu->prach_config_pdu.ra_PreambleIndex = ra->ra_PreambleIndex;
       pdu->prach_config_pdu.prach_tx_power = get_prach_tx_power(mac);
+      // contention based RA without C-RNTI (from idle, re-establishment): the UE has no other UL until the RAR
+      pdu->prach_config_pdu.send_ahead = !mac->msg3_C_RNTI && !ra->cfra;
       nr_scheduled_response_t scheduled_response = {.ul_config = &prach_ul_config, .mac = mac, .module_id = mac->ue_id};
       if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
         pthread_mutex_init(&prach_ul_config.mutex_ul_config, NULL);

@@ -310,8 +310,9 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
 
       case FAPI_NR_UL_CONFIG_TYPE_PRACH: {
         // arrives ahead of the PRACH slot: start preparing the preamble now
-        nr_ue_prach_request(phy, ul_config->frame, &pdu->prach_config_pdu);
+        // before the request: the RX thread that sends the PRACH ahead applies it first
         phy->timing_advance = 0;
+        nr_ue_prach_request(phy, ul_config->frame, &pdu->prach_config_pdu);
         pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // not handle it any more
       } break;
 

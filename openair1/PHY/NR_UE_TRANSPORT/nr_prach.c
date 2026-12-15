@@ -401,8 +401,19 @@ bool nr_ue_prach_take(NR_UE_PRACH *prach)
   return true;
 }
 
+static void nr_ue_prach_forget(NR_UE_PRACH *prach)
+{
+  if (prach->ahead_pushed) {
+    join_task_ans(&prach->done);
+    prach->ahead_pushed = false;
+  }
+  __atomic_store_n(&prach->ahead, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&prach->ahead_wanted, false, __ATOMIC_RELEASE);
+}
+
 void nr_ue_prach_reset(NR_UE_PRACH *prach)
 {
+  nr_ue_prach_forget(prach);
   nr_ue_prach_take(prach);
   for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
     prach->tx_frame[s] = -1;
@@ -422,6 +433,7 @@ void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_
 {
   NR_UE_PRACH *prach = ue->prach_vars[0];
   const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  nr_ue_prach_forget(prach);
   if (nr_ue_prach_take(prach))
     LOG_W(PHY,
           "PRACH of %d.%d not sent (its TX slot did not come), replaced by %d.%d\n",
@@ -442,4 +454,7 @@ void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_
   init_task_ans(&prach->ready, 1);
   __atomic_store_n(&prach->job_pending, true, __ATOMIC_RELEASE);
   pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = nr_ue_prach_job, .args = ue});
+  // the TX slots send it unless the RX thread sends it ahead before scheduling the first of them
+  if (pdu->send_ahead && !ue->fd_ifdevice && ue->sl_mode != SL_MODE2_SUPPORTED)
+    __atomic_store_n(&prach->ahead_wanted, true, __ATOMIC_RELEASE);
 }
