@@ -1033,6 +1033,35 @@ void init_ue_actors(Actor_t *sync_actor, Actor_t *dl_actors, Actor_t *ul_actors)
           have > need + 1 ? " (extra cores unused)" : "");
 }
 
+/* Start the TX processing of the slot. It runs in parallel with RX slot processing: rx_to_tx is the limit to get the UL
+   data to encode from a RX slot */
+static void ue_thread_schedule_tx_slot(PHY_VARS_NR_UE *UE,
+                                       const UE_nr_rxtx_proc_t *proc_tx,
+                                       int writeBlockSize,
+                                       uint64_t absolute_deadline_us,
+                                       Actor_t *ul_actors,
+                                       int nb_slot_frame,
+                                       uint64_t next_slot_and_frame,
+                                       int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRAME],
+                                       enum stream_status_e *stream_status)
+{
+  const int slot = proc_tx->nr_slot_tx;
+  const uint64_t slot_and_frame = slot + proc_tx->frame_tx * nb_slot_frame;
+  nr_ue_schedule_tx_slot(UE,
+                         proc_tx,
+                         writeBlockSize,
+                         absolute_deadline_us,
+                         ul_actors,
+                         slot_and_frame,
+                         next_slot_and_frame,
+                         tx_wait_for_dlsch[slot],
+                         *stream_status == STREAM_STATUS_SYNCED,
+                         process_slot_tx_pusch_job,
+                         process_slot_tx_job);
+  *stream_status = STREAM_STATUS_SYNCED;
+  tx_wait_for_dlsch[slot] = 0;
+}
+
 void *UE_thread(void *arg)
 {
   //this thread should be over the processing thread to keep in real time
@@ -1390,45 +1419,22 @@ void *UE_thread(void *arg)
     memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
     UE_dl_slot_indication(UE, &curMsgRx->proc, phy_data_rx);
 
-    /* Receive the PDCCH symbols first and decode PDCCH while the rest of the slot is received: the DCIs are
-       known about one slot earlier than when the whole slot is read first */
+    /* Receive the slot head first, up to the last PDCCH symbol and at least symbol 1 for the RX timestamp. Once PDCCH
+       is decoded, the TX slot has its grants and knows the PDSCHs it acknowledges: schedule it before receiving the rest
+       of the slot. Sidelink schedules the TX slot after the slot processing, that adds its PSFCH feedback slots */
+    const bool sl = UE->sl_mode == SL_MODE2_SUPPORTED;
     const int readBlockSize = get_readBlockSize(slot_nr, fp) - iq_shift_to_apply;
-    const int pdcchBlockSize = min(get_pdcch_readBlockSize(UE, &curMsgRx->proc, phy_data_rx), readBlockSize);
+    int headBlockSize = readBlockSize;
+    if (split_rx_read(UE))
+      headBlockSize =
+          min(max(get_pdcch_readBlockSize(UE, &curMsgRx->proc, phy_data_rx), get_samples_symbol_duration(fp, slot_nr, 1, 1)),
+              readBlockSize);
     openair0_timestamp_t rx_timestamp;
-    if (pdcchBlockSize > 0) {
-      int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, pdcchBlockSize, fp->nb_antennas_rx);
-      AssertFatal(pdcchBlockSize == tmp, "read to rf board failed %d", tmp);
-    }
-    UE_pdcch_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, phy_data_rx);
-    const int restBlockSize = readBlockSize - pdcchBlockSize;
-    if (restBlockSize > 0) {
-      c16_t *rxp_rest[fp->nb_antennas_rx];
-      for (int i = 0; i < fp->nb_antennas_rx; i++)
-        rxp_rest[i] = rxp[i] + pdcchBlockSize;
-      openair0_timestamp_t rest_timestamp;
-      int tmp = nrue_ru_read(UE, &rest_timestamp, (void **)rxp_rest, restBlockSize, fp->nb_antennas_rx);
-      AssertFatal(restBlockSize == tmp, "read to rf board failed %d", tmp);
-      if (pdcchBlockSize == 0)
-        rx_timestamp = rest_timestamp;
-    }
-    metadata meta = {.slot =  curMsg.proc.nr_slot_rx, .frame =  curMsg.proc.frame_rx};
-    UEscopeCopyWithMetadata(UE, ueTimeDomainSamples, rxp[0] - firstSymSamp, sizeof(c16_t), 1, readBlockSize, 0, &meta);
+    int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, headBlockSize, fp->nb_antennas_rx);
+    AssertFatal(headBlockSize == tmp, "read to rf board failed %d", tmp);
     struct timespec current_time;
     if (clock_gettime(CLOCK_REALTIME, &current_time)) {
       LOG_E(PHY, "clock_gettime failed\n");
-    }
-
-    if(slot_nr == (nb_slot_frame - 1)) {
-      // read in first symbol of next frame and adjust for timing drift
-      int first_symbols = fp->ofdm_symbol_size + fp->nb_prefix_samples0; // first symbol of every frames
-
-      if (first_symbols > 0) {
-        openair0_timestamp_t ignore_timestamp;
-        int tmp = nrue_ru_read(UE, &ignore_timestamp, (void **)UE->common_vars.rxdata, first_symbols, fp->nb_antennas_rx);
-        AssertFatal(first_symbols == tmp, "read to rf board failed %d", tmp);
-
-      } else
-        LOG_E(PHY,"can't compensate: diff =%d\n", first_symbols);
     }
 
     // use previous timing_advance value to compute writeTimestamp
@@ -1459,6 +1465,58 @@ void *UE_thread(void *arg)
       writeBlockSize = 0;
     }
 
+    UE_pdcch_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, phy_data_rx);
+
+    // apply new NTN timing information: from the next TX slot, that this one is linked to
+    apply_ntn_config(UE,
+                     fp,
+                     curMsg.proc.hfn_rx,
+                     curMsg.proc.frame_rx,
+                     curMsg.proc.nr_slot_rx,
+                     &duration_rx_to_tx,
+                     &timing_advance,
+                     &ntn_koffset,
+                     &ntn_targetcell);
+
+    UE_nr_rxtx_proc_t proc_tx = curMsg.proc;
+    proc_tx.timestamp_tx = writeTimestamp;
+    const uint64_t next_tx_slot_and_frame = absolute_slot + duration_rx_to_tx + 1;
+    if (!sl)
+      ue_thread_schedule_tx_slot(UE,
+                                 &proc_tx,
+                                 writeBlockSize,
+                                 absolute_deadline_us,
+                                 ul_actors,
+                                 nb_slot_frame,
+                                 next_tx_slot_and_frame,
+                                 tx_wait_for_dlsch,
+                                 &stream_status);
+
+    const int restBlockSize = readBlockSize - headBlockSize;
+    if (restBlockSize > 0) {
+      c16_t *rxp_rest[fp->nb_antennas_rx];
+      for (int i = 0; i < fp->nb_antennas_rx; i++)
+        rxp_rest[i] = rxp[i] + headBlockSize;
+      openair0_timestamp_t rest_timestamp;
+      tmp = nrue_ru_read(UE, &rest_timestamp, (void **)rxp_rest, restBlockSize, fp->nb_antennas_rx);
+      AssertFatal(restBlockSize == tmp, "read to rf board failed %d", tmp);
+    }
+    metadata meta = {.slot = curMsg.proc.nr_slot_rx, .frame = curMsg.proc.frame_rx};
+    UEscopeCopyWithMetadata(UE, ueTimeDomainSamples, rxp[0] - firstSymSamp, sizeof(c16_t), 1, readBlockSize, 0, &meta);
+
+    if (slot_nr == (nb_slot_frame - 1)) {
+      // read in first symbol of next frame and adjust for timing drift
+      int first_symbols = fp->ofdm_symbol_size + fp->nb_prefix_samples0; // first symbol of every frames
+
+      if (first_symbols > 0) {
+        openair0_timestamp_t ignore_timestamp;
+        int tmp = nrue_ru_read(UE, &ignore_timestamp, (void **)UE->common_vars.rxdata, first_symbols, fp->nb_antennas_rx);
+        AssertFatal(first_symbols == tmp, "read to rf board failed %d", tmp);
+
+      } else
+        LOG_E(PHY, "can't compensate: diff =%d\n", first_symbols);
+    }
+
     if (curMsg.proc.nr_slot_rx == 0)
       nr_ue_rrc_timer_trigger(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
 
@@ -1473,36 +1531,16 @@ void *UE_thread(void *arg)
       delNotifiedFIFO_elt(newRx);
     }
 
-    // apply new NTN timing information
-    apply_ntn_config(UE,
-                     fp,
-                     curMsg.proc.hfn_rx,
-                     curMsg.proc.frame_rx,
-                     curMsg.proc.nr_slot_rx,
-                     &duration_rx_to_tx,
-                     &timing_advance,
-                     &ntn_koffset,
-                     &ntn_targetcell);
-
-    // Start TX slot processing here. It runs in parallel with RX slot processing
-    // in current code, DURATION_RX_TO_TX constant is the limit to get UL data to encode from a RX slot
-    UE_nr_rxtx_proc_t proc_tx = curMsg.proc;
-    proc_tx.timestamp_tx = writeTimestamp;
-    int slot = proc_tx.nr_slot_tx;
-    uint64_t slot_and_frame = slot + proc_tx.frame_tx * nb_slot_frame;
-    nr_ue_schedule_tx_slot(UE,
-                           &proc_tx,
-                           writeBlockSize,
-                           absolute_deadline_us,
-                           ul_actors,
-                           slot_and_frame,
-                           absolute_slot + duration_rx_to_tx + 1, // the next TX slot, with the NTN K_offset applied
-                           tx_wait_for_dlsch[slot],
-                           stream_status == STREAM_STATUS_SYNCED,
-                           process_slot_tx_pusch_job,
-                           process_slot_tx_job);
-    stream_status = STREAM_STATUS_SYNCED;
-    tx_wait_for_dlsch[slot] = 0;
+    if (sl)
+      ue_thread_schedule_tx_slot(UE,
+                                 &proc_tx,
+                                 writeBlockSize,
+                                 absolute_deadline_us,
+                                 ul_actors,
+                                 nb_slot_frame,
+                                 next_tx_slot_and_frame,
+                                 tx_wait_for_dlsch,
+                                 &stream_status);
   }
   LOG_W(NR_PHY, "UE main thread is ending\n");
   for (int i = 0; i < num_ul_actors; i++)
