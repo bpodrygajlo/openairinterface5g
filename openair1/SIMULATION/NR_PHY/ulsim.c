@@ -27,6 +27,7 @@
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
+#include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_RU.h"
 #include "PHY/defs_gNB.h"
@@ -148,6 +149,7 @@ int main(int argc, char *argv[])
   int print_perf = 0;
   int msg3_flag = 0;
   bool uci_on_pusch = false;
+  bool early_encode = false;
   bool no_phase_pre_comp = false;
   int rv_index = 0;
   float roundStats;
@@ -209,7 +211,7 @@ int main(int argc, char *argv[])
   void *d_channel_coeffs_gpu = NULL;
 #endif
 
-  while ((c = getopt(argc, argv, "--:O:a:b:c:d:D:ef:g:h:i:jk:l:m:n:o:p:q:r:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:K:"))
+  while ((c = getopt(argc, argv, "--:O:a:b:c:d:D:ef:g:h:i:jk:l:m:n:o:p:q:xr:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:K:"))
          != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
@@ -346,6 +348,10 @@ int main(int argc, char *argv[])
         printf("Invalid -o argument '%s', expected <ack_bits>,<csi1_bits>,<csi2_bits>\n", optarg);
         exit(1);
       }
+      break;
+
+    case 'x':
+      early_encode = true;
       break;
 
     case 'q':
@@ -543,6 +549,7 @@ int main(int argc, char *argv[])
       printf("-M Use limited buffer rate-matching\n");
       printf("-n Number of trials to simulate\n");
       printf("-o UCI on PUSCH, 1st value number of ACK bits, 2nd value CSI part1 bits, 3rd value CSI part2 bits\n");
+      printf("-x Encode the PUSCH data before its UCI is known, as the UE does: with -o, the UE encodes again with the UCI\n");
       printf("-p Use extended prefix mode\n");
       printf("-P Print ULSCH performances\n");
       printf("-q MCS table\n");
@@ -1309,6 +1316,13 @@ int main(int argc, char *argv[])
         if (input_fd == NULL) {
           // set FAPI parameters for UE, put them in the scheduled response and call
           nr_ue_scheduled_response(&scheduled_response);
+          if (early_encode) {
+            nfapi_nr_ue_pusch_pdu_t *pdu = &phy_data.ulsch.pusch_pdu;
+            const nfapi_nr_ue_pusch_uci_t uci = pdu->pusch_uci;
+            pdu->pusch_uci = (nfapi_nr_ue_pusch_uci_t){0};
+            nr_ue_ulsch_encode(UE, frame, slot, &phy_data);
+            pdu->pusch_uci = uci;
+          }
 
           /////////////////////////phy_procedures_nr_ue_TX///////////////////////
           ///////////

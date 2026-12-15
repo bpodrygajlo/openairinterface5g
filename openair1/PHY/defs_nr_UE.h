@@ -483,7 +483,10 @@ typedef struct PHY_VARS_NR_UE_s {
   uint8_t *phy_sim_dlsch_b;
   uint8_t *phy_sim_test_buf;
 
+  // TX control job of a slot: joined by the DL decoding of the PDSCHs acknowledged in the slot and by its PUSCH data job
   dynamic_barrier_t process_slot_tx_barriers[NUM_PROCESS_SLOT_TX_BARRIERS];
+  // TX PUSCH data job of a slot: joined by the control job of the previous slot, once its MAC scheduling is done
+  dynamic_barrier_t process_slot_tx_data_barriers[NUM_PROCESS_SLOT_TX_BARRIERS];
   // Accessed atomically; counts every TX job return, including cancelled work.
   uint64_t tx_jobs_completed;
 
@@ -624,8 +627,17 @@ typedef struct {
   sss_detection_result_t sss_res;
 } nr_ssb_search_params_t;
 
+/* PUSCH encoded by the PUSCH data step, ahead of the UCI multiplexing */
+typedef struct {
+  bool valid;
+  unsigned int G; // PUSCH data coded bits
+  rate_match_info_uci_t rm_info;
+  nfapi_nr_ue_pusch_uci_t uci; // UCI the PUSCH was rate matched for
+} nr_ue_ulsch_encoded_t;
+
 typedef struct nr_phy_data_tx_s {
   NR_UE_ULSCH_t ulsch;
+  nr_ue_ulsch_encoded_t ulsch_encoded;
   NR_UE_PUCCH pucch_vars;
   NR_UE_SRS srs_vars;
 
@@ -669,7 +681,15 @@ typedef struct nr_rxtx_thread_data_s {
   dynamic_barrier_t* next_barrier;
   uint64_t absolute_deadline_us;
   Actor_t *ul_actors;
+  struct nr_ue_tx_slot_s *tx; // TX: shared by the PUSCH data job and the control job of the slot
 } nr_rxtx_thread_data_t;
+
+/* TX of a slot in two jobs: the PUSCH data job schedules and encodes the PUSCH without waiting for the DL decoding of the
+   PDSCHs acknowledged in the slot, the control job waits for it, schedules the UCI and transmits */
+typedef struct nr_ue_tx_slot_s {
+  nr_phy_data_tx_t phy_data;
+  nr_uplink_indication_t ul_indication; // MAC UL scheduling state, from the PUSCH data job to the control job
+} nr_ue_tx_slot_t;
 
 typedef struct LDPCDecode_ue_s {
   PHY_VARS_NR_UE *phy_vars_ue;

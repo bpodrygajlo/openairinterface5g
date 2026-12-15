@@ -244,7 +244,11 @@ static void dump_pusch_pdu(int instance, int frame, int slot, nfapi_nr_ue_pusch_
         pusch_pdu->pusch_data.num_cb);
 }
 
-static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_request_t *ul_config, nr_phy_data_tx_t *phy_data)
+/* keep_pusch: the PUSCH PDU stays in ul_config, for the MAC to multiplex the UCI on it, and comes again without payload */
+static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy,
+                                        fapi_nr_ul_config_request_t *ul_config,
+                                        nr_phy_data_tx_t *phy_data,
+                                        bool keep_pusch)
 {
   fapi_nr_ul_config_request_pdu_t *pdu = fapiLockIterator(ul_config, ul_config->frame, ul_config->slot);
   if (!pdu) {
@@ -288,7 +292,10 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
         }
 
         phy_data->ulsch.status = NR_ACTIVE;
-        pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // not handle it any more
+        if (keep_pusch)
+          pdu->pusch_config_pdu.tx_request_body.fapiTxPdu = NULL; // copied, and the MAC buffer goes out of scope
+        else
+          pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // not handle it any more
       } break;
 
       case FAPI_NR_UL_CONFIG_TYPE_PUCCH: {
@@ -332,7 +339,7 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
   }
 
   LOG_D(PHY, "clear ul_config\n");
-  release_ul_config(pdu, true);
+  release_ul_config(pdu, !keep_pusch);
 }
 
 int8_t nr_ue_scheduled_response(nr_scheduled_response_t *scheduled_response)
@@ -348,7 +355,10 @@ int8_t nr_ue_scheduled_response(nr_scheduled_response_t *scheduled_response)
                                 scheduled_response->dl_config,
                                 (nr_phy_data_t *)scheduled_response->phy_data);
   if (scheduled_response->ul_config)
-    nr_ue_scheduled_response_ul(phy, scheduled_response->ul_config, (nr_phy_data_tx_t *)scheduled_response->phy_data);
+    nr_ue_scheduled_response_ul(phy,
+                                scheduled_response->ul_config,
+                                (nr_phy_data_tx_t *)scheduled_response->phy_data,
+                                scheduled_response->keep_pusch);
 
   if (scheduled_response->sl_rx_config || scheduled_response->sl_tx_config) {
     sl_handle_scheduled_response(scheduled_response);

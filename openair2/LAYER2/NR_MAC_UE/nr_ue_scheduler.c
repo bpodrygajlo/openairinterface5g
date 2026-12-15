@@ -2695,11 +2695,12 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   return true; // success if we got at least one sdu
 }
 
-void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
+typedef uint8_t ulsch_input_buffers_t[FAPI_NR_UL_CONFIG_LIST_NUM][MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS * 1056];
+
+/* Schedules RA, SRS and the PUSCH payloads of the slot. Returns false if the UL scheduling of the slot must stop. The PUSCH
+   PDUs point to ulsch_input_buffer_array: they must be handed to the PHY before it goes out of scope */
+static void nr_ue_ul_scheduler_ra(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
 {
-  int cc_id = ul_info->cc_id;
-  frame_t frame_tx = ul_info->frame;
-  slot_t slot_tx = ul_info->slot;
   RA_config_t *ra = &mac->ra;
 
   if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE) {
@@ -2710,8 +2711,17 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
 
   if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_GENERATE_PREAMBLE)
     nr_ue_prach_scheduler(mac, frame_tx, slot_tx);
+}
 
-  bool BSRsent = false;
+static bool nr_ue_ul_scheduler_pusch_pdus(NR_UE_MAC_INST_t *mac,
+                                          frame_t frame_tx,
+                                          slot_t slot_tx,
+                                          ulsch_input_buffers_t ulsch_input_buffer_array,
+                                          bool *BSRsent)
+{
+  RA_config_t *ra = &mac->ra;
+  nr_ue_ul_scheduler_ra(mac, frame_tx, slot_tx);
+
   if (mac->state == UE_CONNECTED) {
     nr_ue_periodic_srs_scheduling(mac, frame_tx, slot_tx);
     nr_update_rlc_buffers_status(mac, frame_tx, slot_tx);
@@ -2719,7 +2729,6 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
 
   // Schedule ULSCH only if the current frame and slot match those in ul_config_req
   // AND if a UL grant (UL DCI or Msg3) has been received (as indicated by num_pdus)
-  uint8_t ulsch_input_buffer_array[FAPI_NR_UL_CONFIG_LIST_NUM][MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS * 1056];
   int number_of_pdus = 0;
 
   /* Stale ul_config (frame mismatch on a slot-indexed buffer) must not abort the
@@ -2763,7 +2772,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
               // UL data arrival during RRC_CONNECTED when UL synchronisation status is "non-synchronised"
               release_ul_config(ulcfg_pdu, false);
               trigger_MAC_UE_RA(mac, NULL);
-              return;
+              return false;
             }
             // Getting IP traffic to be transmitted
             int tx_power = pdu->tx_power;
@@ -2780,7 +2789,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
                                       tp_enabled,
                                       pdu->rb_size,
                                       pdu->rb_start);
-            if (nr_ue_get_sdu(mac, frame_tx, slot_tx, ulsch_input_buffer, TBS_bytes, tx_power, P_CMAX, &BSRsent)) {
+            if (nr_ue_get_sdu(mac, frame_tx, slot_tx, ulsch_input_buffer, TBS_bytes, tx_power, P_CMAX, BSRsent)) {
               pdu->tx_request_body.fapiTxPdu = ulsch_input_buffer;
               pdu->tx_request_body.pdu_length = TBS_bytes;
               number_of_pdus++;
@@ -2817,19 +2826,80 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
     }
     release_ul_config(ulcfg_pdu, false);
   }
+  return true;
+}
+
+static void nr_ue_ul_scheduled_response(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info, bool keep_pusch)
+{
+  if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
+    LOG_D(NR_MAC, "3# scheduled_response transmitted,%d, %d\n", ul_info->frame, ul_info->slot);
+    nr_scheduled_response_t scheduled_response = {.ul_config = mac->ul_config_request + ul_info->slot,
+                                                  .mac = mac,
+                                                  .module_id = mac->ue_id,
+                                                  .CC_id = ul_info->cc_id,
+                                                  .phy_data = ul_info->phy_data,
+                                                  .keep_pusch = keep_pusch};
+    mac->if_module->scheduled_response(&scheduled_response);
+  }
+}
+
+static bool has_pusch(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
+{
+  fapi_nr_ul_config_request_pdu_t *ulcfg_pdu = lockGet_ul_iterator(mac, frame_tx, slot_tx);
+  if (!ulcfg_pdu)
+    return false;
+  bool pusch = false;
+  for (; ulcfg_pdu->pdu_type != FAPI_NR_END; ulcfg_pdu++)
+    pusch |= ulcfg_pdu->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH;
+  release_ul_config(ulcfg_pdu, false);
+  return pusch;
+}
+
+/* The PUSCH step runs before the DL decoding of the PDSCHs acknowledged in the slot. Only in RRC connected mode outside RA:
+   in RA, the PUSCH content depends on the RA state that this decoding (Msg4) can change */
+void nr_ue_ul_scheduler_pusch(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
+{
+  ul_info->step = NR_UE_UL_SCHED_ALL;
+  const nrRA_UE_state_t ra_state = mac->ra.ra_state;
+  if (mac->state != UE_CONNECTED || (ra_state != nrRA_UE_IDLE && ra_state != nrRA_SUCCEEDED))
+    return;
+  if (!has_pusch(mac, ul_info->frame, ul_info->slot))
+    return;
+
+  ulsch_input_buffers_t ulsch_input_buffer_array;
+  bool BSRsent = false;
+  if (!nr_ue_ul_scheduler_pusch_pdus(mac, ul_info->frame, ul_info->slot, ulsch_input_buffer_array, &BSRsent)) {
+    ul_info->step = NR_UE_UL_SCHED_STOPPED;
+    return;
+  }
+  // the PHY copies the PUSCH payloads, and keeps the PDU for the UCI multiplexing
+  nr_ue_ul_scheduled_response(mac, ul_info, true);
+  ul_info->step = NR_UE_UL_SCHED_PUSCH_DONE;
+  ul_info->bsr_sent = BSRsent;
+}
+
+void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
+{
+  frame_t frame_tx = ul_info->frame;
+  slot_t slot_tx = ul_info->slot;
+
+  if (ul_info->step == NR_UE_UL_SCHED_STOPPED)
+    return;
+
+  ulsch_input_buffers_t ulsch_input_buffer_array;
+  bool BSRsent = ul_info->bsr_sent;
+  if (ul_info->step == NR_UE_UL_SCHED_ALL) {
+    if (!nr_ue_ul_scheduler_pusch_pdus(mac, frame_tx, slot_tx, ulsch_input_buffer_array, &BSRsent))
+      return;
+  } else {
+    // the DL decoding since the PUSCH step may have triggered RA
+    nr_ue_ul_scheduler_ra(mac, frame_tx, slot_tx);
+  }
 
   if(mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING)
     nr_ue_pucch_scheduler(mac, frame_tx, slot_tx);
 
-  if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
-    LOG_D(NR_MAC, "3# scheduled_response transmitted,%d, %d\n", frame_tx, slot_tx);
-    nr_scheduled_response_t scheduled_response = {.ul_config = mac->ul_config_request + slot_tx,
-                                                  .mac = mac,
-                                                  .module_id = mac->ue_id,
-                                                  .CC_id = cc_id,
-                                                  .phy_data = ul_info->phy_data};
-    mac->if_module->scheduled_response(&scheduled_response);
-  }
+  nr_ue_ul_scheduled_response(mac, ul_info, false);
 
   if(mac->state == UE_CONNECTED)
     nr_update_sr(mac, BSRsent);

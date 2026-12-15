@@ -53,6 +53,13 @@ typedef struct {
 } nr_downlink_indication_t;
 
 
+/// UL scheduling of a slot, in two steps: the PUSCH step may run before the DL decoding the UCI depends on
+typedef enum {
+  NR_UE_UL_SCHED_ALL = 0, ///< nothing scheduled yet: the UL indication runs the whole UL scheduler
+  NR_UE_UL_SCHED_PUSCH_DONE, ///< the PUSCH step scheduled the PUSCH: the UL indication schedules the rest
+  NR_UE_UL_SCHED_STOPPED, ///< the PUSCH step stopped the UL scheduling of the slot (RA triggered)
+} nr_ue_ul_sched_step_t;
+
 typedef struct {
     /// module id
     module_id_t module_id;
@@ -70,6 +77,10 @@ typedef struct {
 
     void *phy_data;
 
+    /// UL scheduling done by the PUSCH step of the slot
+    nr_ue_ul_sched_step_t step;
+    /// a BSR was sent in the PUSCH scheduled by the PUSCH step
+    bool bsr_sent;
 } nr_uplink_indication_t;
 
 typedef struct {
@@ -129,6 +140,8 @@ typedef struct {
     /// returned to L1 via nr_scheduled_response_t
     void *phy_data;
     struct NR_UE_MAC_INST_s *mac;
+    /// keep the PUSCH PDU in ul_config, for the UCI to be multiplexed on it later
+    bool keep_pusch;
 } nr_scheduled_response_t;
 
 typedef struct {
@@ -238,6 +251,7 @@ typedef struct nr_ue_if_module_s {
   nr_ue_synch_request_f      *synch_request;
   nr_ue_dl_indication_f      *dl_indication;
   nr_ue_ul_indication_f      *ul_indication;
+  nr_ue_ul_indication_f      *ul_indication_pusch;
   nr_ue_sl_indication_f      *sl_indication;
   nr_ue_slot_indication_f    *slot_indication;
   nr_ue_meas_ind_f           *meas_ind;
@@ -257,6 +271,12 @@ nr_ue_if_module_t *nr_ue_if_module_init(uint32_t module_id);
 int nr_ue_dl_indication(nr_downlink_indication_t *dl_info);
 
 int nr_ue_ul_indication(nr_uplink_indication_t *ul_info);
+
+/**\brief PUSCH step of the UL scheduling, before the DL decoding of the PDSCHs acknowledged in the slot.
+   Schedules the PUSCH of the slot, if it does not depend on that decoding, and sets ul_info->step.
+   nr_ue_ul_indication() then schedules the rest of the slot.
+   \param ul_info UL indication, kept until nr_ue_ul_indication() for the slot */
+int nr_ue_ul_indication_pusch(nr_uplink_indication_t *ul_info);
 
 void nr_ue_sl_indication(nr_sidelink_indication_t *sl_indication);
 

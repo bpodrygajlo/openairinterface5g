@@ -798,6 +798,88 @@ static uci_on_pusch_bit_type_t *nr_data_control_mapping(const nfapi_nr_ue_pusch_
   return template;
 }
 
+/* PUSCH coded bits, data and UCI */
+static unsigned int get_pusch_G(const nfapi_nr_ue_pusch_pdu_t *pusch_pdu, nr_ptrs_info_t *ptrs_info)
+{
+  const int start_symbol = pusch_pdu->start_symbol_index;
+  const int number_of_symbols = pusch_pdu->nr_of_symbols;
+  int number_dmrs_symbols = 0;
+  for (int i = start_symbol; i < start_symbol + number_of_symbols; i++)
+    number_dmrs_symbols += (pusch_pdu->ul_dmrs_symb_pos >> i) & 0x01;
+  uint32_t unav_res = 0;
+  *ptrs_info = (nr_ptrs_info_t){0};
+  if (pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
+    const unsigned int K_ptrs = pusch_pdu->pusch_ptrs.ptrs_freq_density;
+    const uint8_t L_ptrs = 1 << pusch_pdu->pusch_ptrs.ptrs_time_density;
+    ptrs_info->ptrs_symbols = get_ptrs_symb_idx(number_of_symbols, start_symbol, L_ptrs, pusch_pdu->ul_dmrs_symb_pos);
+    ptrs_info->n_ptrs = (pusch_pdu->rb_size + K_ptrs - 1) / K_ptrs;
+    const int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrs_info->ptrs_symbols, start_symbol, number_of_symbols);
+    unav_res = ptrs_info->n_ptrs * ptrsSymbPerSlot;
+  }
+  const uint8_t nb_dmrs_re_per_rb =
+      ((pusch_pdu->dmrs_config_type == pusch_dmrs_type1) ? 6 : 4) * pusch_pdu->num_dmrs_cdm_grps_no_data;
+  return nr_get_G(pusch_pdu->rb_size,
+                  number_of_symbols,
+                  nb_dmrs_re_per_rb,
+                  number_dmrs_symbols,
+                  unav_res,
+                  pusch_pdu->qam_mod_order,
+                  pusch_pdu->nrOfLayers);
+}
+
+/* the UCI fields the PUSCH data rate matching depends on */
+static bool same_uci_rate_matching(const nfapi_nr_ue_pusch_uci_t *a, const nfapi_nr_ue_pusch_uci_t *b)
+{
+  return a->harq_ack_bit_length == b->harq_ack_bit_length && a->csi_payload.p1_bits == b->csi_payload.p1_bits
+         && a->csi_payload.p2_bits == b->csi_payload.p2_bits && a->alpha_scaling == b->alpha_scaling
+         && a->beta_offset_harq_ack == b->beta_offset_harq_ack && a->beta_offset_csi1 == b->beta_offset_csi1
+         && a->beta_offset_csi2 == b->beta_offset_csi2;
+}
+
+void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE, const uint32_t frame, const uint8_t slot, nr_phy_data_tx_t *phy_data)
+{
+  nr_ue_ulsch_encoded_t *enc = &phy_data->ulsch_encoded;
+  enc->valid = false;
+  if (phy_data->ulsch.status != NR_ACTIVE)
+    return;
+
+  const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &phy_data->ulsch.pusch_pdu;
+  NR_UL_UE_HARQ_t *harq_process_ul_ue = &UE->ul_harq_processes[pusch_pdu->pusch_data.harq_process_id];
+  nr_ptrs_info_t ptrs_info;
+  unsigned int G[1] = {get_pusch_G(pusch_pdu, &ptrs_info)};
+  uint8_t ULSCH_ids[1] = {0};
+
+  if (nr_ulsch_pre_encoding(harq_process_ul_ue, pusch_pdu->pusch_data.tb_size, pusch_pdu->nrOfLayers, pusch_pdu->ldpcBaseGraph)
+      != 0) {
+    LOG_E(PHY, "Error pre-encoding\n");
+    return;
+  }
+
+  rate_match_info_uci_t rm_info = {0};
+  bool uci_present = (pusch_pdu->pusch_uci.harq_ack_bit_length != 0) || (pusch_pdu->pusch_uci.csi_payload.p1_bits != 0);
+  if (uci_present) {
+    rm_info = calc_rate_match_info_uci(pusch_pdu, &ptrs_info, harq_process_ul_ue, &G[0]);
+    if (rm_info.E_uci_ACK > MAX_UCI_CODED_BITS || rm_info.E_uci_CSI1 > MAX_UCI_CODED_BITS
+        || rm_info.E_uci_CSI2 > MAX_UCI_CODED_BITS) {
+      LOG_E(PHY,
+            "UCI on PUSCH encoded lengths ACK=%u CSI1=%u CSI2=%u exceed the %u-bit buffer capacity\n",
+            rm_info.E_uci_ACK,
+            rm_info.E_uci_CSI1,
+            rm_info.E_uci_CSI2,
+            MAX_UCI_CODED_BITS);
+      return;
+    }
+  }
+
+  if (nr_ulsch_encoding(UE, &phy_data->ulsch, frame, slot, G, 1, ULSCH_ids) == -1)
+    return;
+
+  enc->G = G[0];
+  enc->rm_info = rm_info;
+  enc->uci = pusch_pdu->pusch_uci;
+  enc->valid = true;
+}
+
 void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
                             const uint32_t frame,
                             const uint8_t slot,
@@ -813,10 +895,8 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
 
   start_meas_nr_ue_phy(UE, PUSCH_PROC_STATS);
 
-  uint8_t ULSCH_ids[1];
   unsigned int G[1];
   uint8_t pusch_id = 0;
-  ULSCH_ids[pusch_id] = 0;
   LOG_D(PHY, "nr_ue_ulsch_procedures_slot hard_id %d %d.%d prepare for coding\n", harq_pid, frame, slot);
 
   NR_UE_ULSCH_t *ulsch_ue = &phy_data->ulsch;
@@ -849,22 +929,13 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
   ///////////////////////PTRS parameters' initialization///////////////////
 
   unsigned int K_ptrs = 0, k_RE_ref = 0;
-  uint32_t unav_res = 0;
-  nr_ptrs_info_t ptrs_info = {0};
   if (pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
     K_ptrs = pusch_pdu->pusch_ptrs.ptrs_freq_density;
     k_RE_ref = pusch_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset;
-    uint8_t L_ptrs = 1 << pusch_pdu->pusch_ptrs.ptrs_time_density;
-    ptrs_info.ptrs_symbols = get_ptrs_symb_idx(number_of_symbols, start_symbol, L_ptrs, ul_dmrs_symb_pos);
-    ptrs_info.n_ptrs = (nb_rb + K_ptrs - 1) / K_ptrs;
-    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrs_info.ptrs_symbols, start_symbol, number_of_symbols);
-    unav_res = ptrs_info.n_ptrs * ptrsSymbPerSlot;
   }
-
-  G[pusch_id] = nr_get_G(nb_rb, number_of_symbols, nb_dmrs_re_per_rb, number_dmrs_symbols, unav_res, mod_order, Nl);
-
+  nr_ptrs_info_t ptrs_info;
   // Capture the initial total PUSCH bits. This is the total_codeword_length for mapping.
-  unsigned int G_initial_total_pusch_bits = G[pusch_id];
+  const unsigned int G_initial_total_pusch_bits = get_pusch_G(pusch_pdu, &ptrs_info);
 
   uci_on_pusch_bit_type_t template_buffer[G_initial_total_pusch_bits];
 
@@ -896,34 +967,19 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
 
   /////////////////////////ULSCH coding/////////////////////////
 
-  rate_match_info_uci_t rm_info = {0};
-  if (nr_ulsch_pre_encoding(harq_process_ul_ue, pusch_pdu->pusch_data.tb_size, pusch_pdu->nrOfLayers, pusch_pdu->ldpcBaseGraph)
-      != 0) {
-    LOG_E(PHY, "Error pre-encoding\n");
-    return;
-  }
-
-  bool uci_present = (pusch_pdu->pusch_uci.harq_ack_bit_length != 0) || (pusch_pdu->pusch_uci.csi_payload.p1_bits != 0);
-  if (uci_present) {
-    rm_info = calc_rate_match_info_uci(pusch_pdu, &ptrs_info, harq_process_ul_ue, &G[pusch_id]);
-    if (rm_info.E_uci_ACK > MAX_UCI_CODED_BITS
-        || rm_info.E_uci_CSI1 > MAX_UCI_CODED_BITS
-        || rm_info.E_uci_CSI2 > MAX_UCI_CODED_BITS) {
-      LOG_E(PHY,
-            "UCI on PUSCH encoded lengths ACK=%u CSI1=%u CSI2=%u exceed the %u-bit buffer capacity\n",
-            rm_info.E_uci_ACK,
-            rm_info.E_uci_CSI1,
-            rm_info.E_uci_CSI2,
-            MAX_UCI_CODED_BITS);
-      stop_meas_nr_ue_phy(UE, PUSCH_PROC_STATS);
-      return;
-    }
-  }
-
-  if (nr_ulsch_encoding(UE, ulsch_ue, frame, slot, G, 1, ULSCH_ids) == -1) {
+  // encoded ahead by the PUSCH data step: valid if the UCI multiplexed since does not change the rate matching
+  nr_ue_ulsch_encoded_t *enc = &phy_data->ulsch_encoded;
+  if (!enc->valid || !same_uci_rate_matching(&enc->uci, &pusch_pdu->pusch_uci))
+    nr_ue_ulsch_encode(UE, frame, slot, phy_data);
+  const bool encoded = enc->valid;
+  enc->valid = false; // consumed
+  if (!encoded) {
     stop_meas_nr_ue_phy(UE, PUSCH_PROC_STATS);
     return;
   }
+  rate_match_info_uci_t rm_info = enc->rm_info;
+  G[pusch_id] = enc->G;
+  const bool uci_present = (pusch_pdu->pusch_uci.harq_ack_bit_length != 0) || (pusch_pdu->pusch_uci.csi_payload.p1_bits != 0);
 
   LOG_D(PHY, "nr_ue_ulsch_procedures_slot hard_id %d %d.%d\n", harq_pid, frame, slot);
 

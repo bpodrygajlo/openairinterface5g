@@ -114,6 +114,15 @@ int nr_slsch_decoding(struct PHY_VARS_NR_UE_s *UE,
                       uint8_t harq_pid,
                       uint32_t G);
 
+/** \brief PUSCH data step: rate matching and LDPC encoding of the PUSCH, for the UCI multiplexed on it at the time.
+    Run ahead of nr_ue_ulsch_procedures(), which encodes again if the UCI multiplexed since changes the rate matching.
+    @param[in] UE pointer to ue variables
+    @param[in] frame frame index
+    @param[in] slot slot index
+    @param[in,out] phy_data PHY layer informations, the encoding result in ulsch_encoded
+*/
+void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE, const uint32_t frame, const uint8_t slot, nr_phy_data_tx_t *phy_data);
+
 /** \brief Alternative entry point to UE uplink shared channels procedures.
     It handles all the HARQ processes in only one call.
     Performs the following functionalities:
