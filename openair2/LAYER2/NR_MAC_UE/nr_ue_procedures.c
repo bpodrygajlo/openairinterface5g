@@ -19,6 +19,7 @@
 /* MAC */
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
+#include "LAYER2/NR_MAC_UE/nr_ue_dai.h"
 #include "common/utils/nr/nr_common.h"
 #include "openair2/NR_UE_PHY_INTERFACE/NR_Packet_Drop.h"
 
@@ -492,20 +493,13 @@ static void set_harq_status(NR_UE_MAC_INST_t *mac,
       if (harq->active &&
           harq->ul_frame == current_harq->ul_frame &&
           harq->ul_slot == current_harq->ul_slot) {
-        // highest_dai is the largest cumulative dai in the set of HARQ allocations for a given slot
-        if (harq->dai_cumul > highest_dai)
-          highest_dai = harq->dai_cumul - 1;
+        // highest_dai is the largest cumulative dai (0-based) in the set of HARQ allocations for a given slot
+        highest_dai = max(highest_dai, harq->dai_cumul - 1);
       }
     }
   }
 
-  current_harq->dai_cumul = temp_dai + 1;  // DAI = 0 (temp_dai) corresponds to 1st assignment and so on
-  // if temp_dai is less or equal than cumulative highest dai for given slot
-  // it's an indication dai was reset due to modulo 4 operation
-  if (temp_dai <= highest_dai) {
-    int mod4_count = (highest_dai + 1) / 4; // to take into account how many times dai wrapped up (modulo 4)
-    current_harq->dai_cumul += (mod4_count * 4);
-  }
+  current_harq->dai_cumul = nr_ue_dai_cumul(temp_dai, highest_dai) + 1; // dai_cumul counts from 1
   LOG_D(NR_MAC,
         "Setting harq_status for harq_id %d, dl %d.%d, sched ul %d.%d fb time %d total dai %d\n",
         harq_id,
