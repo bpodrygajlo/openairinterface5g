@@ -2659,7 +2659,11 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
    \brief This function schedules a positive or negative SR for schedulingRequestID sr_id
           depending on the presence of any active SR and the prohibit timer.
           If the max number of retransmissions is reached, it triggers a new RA  */
-static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot, NR_SchedulingRequestId_t sr_id)
+static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac,
+                        frame_t frame,
+                        slot_t slot,
+                        NR_SchedulingRequestId_t sr_id,
+                        NR_PUCCH_Resource_t *sr_pucch)
 {
   // no UL-SCH resources available for this tti && UE has a valid PUCCH resources for SR configuration for this tti
   NR_UE_SCHEDULING_INFO *si = &mac->scheduling_info;
@@ -2678,8 +2682,13 @@ static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot, NR_Sc
         sr_id, // todo
         nr_timer_is_active(&sr_info->prohibitTimer));
 
-  // TODO check if the PUCCH resource for the SR transmission occasion does not overlap with a UL-SCH resource
   if (!sr_info->pending || nr_timer_is_active(&sr_info->prohibitTimer))
+    return 0;
+
+  // the SR is neither signalled nor counted on a PUCCH resource overlapping a UL-SCH resource (TS 38.321 5.4.4)
+  int start, nr_of_symbols;
+  get_pucch_start_symbol_length(sr_pucch, &start, &nr_of_symbols);
+  if (nr_ue_ulsch_overlap(mac, frame, slot, start, nr_of_symbols))
     return 0;
 
   if (sr_info->counter < sr_info->maxTransmissions) {
@@ -2740,7 +2749,7 @@ bool trigger_periodic_scheduling_request(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *p
       pucch->pucch_resource = sr_pucch;
       pucch->n_sr = 1;
       /* sr_payload = 1 means that this is a positive SR, sr_payload = 0 means that it is a negative SR */
-      int ret = nr_ue_get_SR(mac, frame, slot, sr_Config->schedulingRequestID);
+      int ret = nr_ue_get_SR(mac, frame, slot, sr_Config->schedulingRequestID, sr_pucch);
       if (ret < 0) {
         memset(pucch, 0, sizeof(*pucch));
         return false;
