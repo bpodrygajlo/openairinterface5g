@@ -311,6 +311,8 @@ void remove_ul_config_last_item(fapi_nr_ul_config_request_pdu_t *pdu);
 fapi_nr_ul_config_request_pdu_t *fapiLockIterator(fapi_nr_ul_config_request_t *ul_config, frame_t frame_tx, int slot_tx);
 
 void release_ul_config(fapi_nr_ul_config_request_pdu_t *pdu, bool clearIt);
+/// whether a PUSCH with UL-SCH scheduled in frame_tx.slot_tx overlaps symbols [start_symbol, start_symbol + nr_of_symbols)
+bool nr_ue_ulsch_overlap(NR_UE_MAC_INST_t *mac, frame_t frame_tx, int slot_tx, int start_symbol, int nr_of_symbols);
 int16_t compute_nr_SSB_PL(NR_UE_MAC_INST_t *mac);
 
 // PUSCH scheduler:

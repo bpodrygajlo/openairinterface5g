@@ -376,6 +376,8 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
   int scs = current_UL_BWP->scs;
 
   // Common configuration
+  // only DCI format 0_1 can schedule a PUSCH without UL-SCH (TS 38.212 7.3.1.1.2)
+  pusch_config_pdu->ulsch_indicator = dci_format == NR_UL_DCI_FORMAT_0_1 ? dci->ulsch_indicator : 1;
   pusch_config_pdu->dmrs_config_type = pusch_dmrs_type1;
   pusch_config_pdu->pdu_bit_map = PUSCH_PDU_BITMAP_PUSCH_DATA;
   pusch_config_pdu->nrOfLayers = 1;
@@ -562,7 +564,6 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
 
   } else if (dci) {
     pusch_config_pdu->subcarrier_spacing = scs;
-    pusch_config_pdu->ulsch_indicator = dci->ulsch_indicator;
     if (dci->csi_request.nbits > 0 && dci->csi_request.val > 0) {
       AssertFatal(csi_report, "CSI report needs to be present in case of CSI request\n");
       fill_pusch_uci_struct(pusch_Config, csi_report, pusch_config_pdu);
@@ -858,7 +859,7 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
   pusch_config_pdu->ldpcBaseGraph = get_BG(pusch_config_pdu->pusch_data.tb_size << 3, pusch_config_pdu->target_code_rate);
 
   // The MAC entity shall restart retxBSR-Timer upon reception of a grant for transmission of new data on any UL-SCH
-  if (pusch_config_pdu->pusch_data.new_data_indicator && dci && dci->ulsch_indicator)
+  if (pusch_config_pdu->pusch_data.new_data_indicator && dci && pusch_config_pdu->ulsch_indicator)
     nr_timer_start(&mac->scheduling_info.retxBSR_Timer);
 
   if (pusch_config_pdu->pusch_data.tb_size == 0) {
@@ -1769,6 +1770,25 @@ static void nr_ue_prach_scheduler(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t 
   } // if is_nr_UL_slot
 }
 
+bool nr_ue_ulsch_overlap(NR_UE_MAC_INST_t *mac, frame_t frame_tx, int slot_tx, int start_symbol, int nr_of_symbols)
+{
+  fapi_nr_ul_config_request_pdu_t *ulcfg_pdu = lockGet_ul_iterator(mac, frame_tx, slot_tx);
+  if (!ulcfg_pdu)
+    return false;
+  bool overlap = false;
+  for (; ulcfg_pdu->pdu_type != FAPI_NR_END; ulcfg_pdu++) {
+    const nfapi_nr_ue_pusch_pdu_t *pusch = &ulcfg_pdu->pusch_config_pdu;
+    if (ulcfg_pdu->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH && pusch->ulsch_indicator
+        && start_symbol < pusch->start_symbol_index + pusch->nr_of_symbols
+        && start_symbol + nr_of_symbols > pusch->start_symbol_index) {
+      overlap = true;
+      break;
+    }
+  }
+  release_ul_config(ulcfg_pdu, false);
+  return overlap;
+}
+
 /** @brief Schedule UCI from an overlapping PUCCH onto PUSCH (TS 38.213 clause 9.2.5.3) */
 static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
                                   frame_t frame_tx,
@@ -1781,6 +1801,7 @@ static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
     return NULL;
 
   nfapi_nr_ue_pusch_pdu_t *pusch_pdu = NULL;
+  fapi_nr_ul_config_request_pdu_t *pusch_cfg = NULL;
   while (ulcfg_pdu->pdu_type != FAPI_NR_END) {
     if (ulcfg_pdu->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH) {
       int start_pusch = ulcfg_pdu->pusch_config_pdu.start_symbol_index;
@@ -1825,6 +1846,7 @@ static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
       // PUCCH overlapping in time with PUSCH
       if (start_symbol_index < end_pusch && final_symbol > start_pusch) {
         pusch_pdu = &ulcfg_pdu->pusch_config_pdu;
+        pusch_cfg = ulcfg_pdu;
         break;
       }
     }
@@ -1837,10 +1859,17 @@ static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
   }
 
   // If a UE would transmit on a serving cell a PUSCH without UL-SCH that overlaps with a PUCCH transmission
-  // on a serving cell that includes positive SR information, the UE does not transmit the PUSCH.
-  if (pusch_pdu && pusch_pdu->ulsch_indicator == 0 && pucch->sr_payload == 1) {
+  // on a serving cell that includes positive SR information, the UE does not transmit the PUSCH (TS 38.213 9).
+  if (pusch_pdu->ulsch_indicator == 0 && pucch->sr_payload == 1) {
+    pusch_cfg->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE; // L1 skips it
     release_ul_config(ulcfg_pdu, false);
     return false;
+  }
+
+  // SR is not multiplexed on PUSCH (TS 38.213 9.2.5): a PUCCH carrying only SR is dropped, the PUSCH carries the BSR
+  if (pucch->n_harq == 0 && pucch->csi_payload.p1_bits == 0) {
+    release_ul_config(ulcfg_pdu, false);
+    return true;
   }
 
   // Section 9 of 38.213 states:
@@ -1911,10 +1940,8 @@ static void nr_ue_pucch_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame, int slot
   }
 
   // SR
-  if (mac->state == UE_CONNECTED && trigger_periodic_scheduling_request(mac, &pucch[0], frame, slot)) {
+  if (mac->state == UE_CONNECTED && trigger_periodic_scheduling_request(mac, &pucch[0], frame, slot))
     num_res++;
-    // TODO check if the PUCCH resource for the SR transmission occasion overlap with a UL-SCH resource
-  }
 
   // CSI
   int csi_res = 0;
@@ -1953,7 +1980,17 @@ static void nr_ue_pucch_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame, int slot
     multiplex_pucch_resource(mac, pucch, num_res);
   }
 
-  for (int j = 0; j < num_res; j++) {
+  // a positive SR drops an overlapping PUSCH without UL-SCH (TS 38.213 9): handle it before other UCI goes on that PUSCH
+  int order[sizeofArray(pucch)];
+  int n = 0;
+  for (int j = 0; j < num_res; j++)
+    if (pucch[j].sr_payload == 1)
+      order[n++] = j;
+  for (int j = 0; j < num_res; j++)
+    if (pucch[j].sr_payload != 1)
+      order[n++] = j;
+  for (int k = 0; k < num_res; k++) {
+    const int j = order[k];
     if (pucch[j].n_harq + pucch[j].n_sr + pucch[j].csi_payload.p1_bits != 0) {
       LOG_D(NR_MAC,
             "%d.%d configure pucch, O_ACK %d, O_SR %d, O_CSI %d\n",
