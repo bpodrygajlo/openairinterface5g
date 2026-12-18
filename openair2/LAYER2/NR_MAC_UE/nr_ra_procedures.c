@@ -316,21 +316,6 @@ static void configure_ra_preamble(NR_UE_MAC_INST_t *mac)
   AssertFatal(ra->ro_mask_index <= 0, "Handling of RACH occasion masking indication not implemented\n");
 }
 
-static bool check_mixed_slot_prach(frame_structure_t *fs, int slot, int start_prach, int end_prach)
-{
-  bool is_mixed = is_mixed_slot(slot, fs);
-  if (is_mixed) {
-    tdd_bitmap_t *bitmap = &fs->period_cfg.tdd_slot_bitmap[slot % fs->numb_slots_period];
-    if (bitmap->num_ul_symbols == 0)
-      return false;
-    int ul_end = NR_SYMBOLS_PER_SLOT - 1;
-    int ul_start = NR_SYMBOLS_PER_SLOT - bitmap->num_ul_symbols;
-    if (start_prach < ul_start || end_prach > ul_end)
-      return false;
-  }
-  return true;
-}
-
 static void select_prach_occasion(RA_config_t *ra,
                                   int nb_tx_ssb,
                                   int n,
@@ -372,61 +357,24 @@ static void configure_prach_occasions(NR_UE_MAC_INST_t *mac, int scs)
   int num_ra_occasions_period = 0;
   frame_structure_t *fs = &mac->frame_structure;
   nr_prach_info_t prach_info =  get_nr_prach_occasion_info_from_index(ra->ra_config_index, mac->frequency_range, fs->frame_type);
-  int max_num_occasions = prach_info.N_RA_sfn * prach_info.N_t_slot * prach_info.N_RA_slot * ra->num_fd_occasions;
+  nr_prach_time_occasion_t time_occ[nr_prach_max_time_occasions(&prach_info)];
+  const int num_time_occ = nr_get_prach_time_occasions(&prach_info, scs, fs, sizeofArray(time_occ), time_occ);
+  int max_num_occasions = num_time_occ * ra->num_fd_occasions;
   prach_occasion_info_t ra_occasions_period[max_num_occasions];
-  // Number of PRACH slots within a subframe (or 60kHz slot) to be taken into account only for 30 and 120kHz
-  // as defined in 5.3.2 of 211
-  int prach_slots_in_sf = (scs == 1 || scs == 3) ? prach_info.N_RA_slot : 1;
-  uint64_t temp_s_map = prach_info.s_map;
-  int n_frames = prach_info.y2 == -1 ? 1 : 2;
-  for (int n = 0; n < n_frames; n++) {
-    int sf = 0;
-    for (int s = 0; s < prach_info.N_RA_sfn; s++) { // subframe/60kHz slot occasions in period
-      while (((temp_s_map >> sf) & 0x01) == 0)
-        sf++;
-      int sl = scs == 1 || scs == 3 ? sf * 2 : sf;
-      for (int i = 0; i < prach_slots_in_sf; i++) { // slot per subframe/60kHz slot
-        int add_slot = i;
-        if (scs == 1 || scs == 3) {
-          // if only 1 slot per subframe (or 60kHz slot) in case of 30 or 120kHz it's the odd one
-          // as defined in 5.3.2 of 211
-          if (((prach_info.format & 0xff) > 3) && prach_slots_in_sf == 1)
-            add_slot = 1;
-        }
-        int slot = sl + add_slot;
-        if (!is_ul_slot(slot, fs))
-          continue; // valid PRACH occasion only if slot is UL
-        for (int t = 0; t < prach_info.N_t_slot; t++) { // td occasions within a slot
-          // see 5.3.2 in 211
-          int temp_format = prach_info.format >> 8; // B1, B2 or B3 if A1/B1, A2/B2 or A3/B3 formats in tables
-          if (t != prach_info.N_t_slot - 1 || temp_format == 0xff)
-            temp_format = prach_info.format & 0xff;
-          int start_symbol = prach_info.start_symbol + t * prach_info.N_dur;
-          int end_symbol = start_symbol + prach_info.N_dur;
-          // valid occasion only if PRACH symbols are UL symbols in mixed slot
-          if (fs->frame_type == TDD && !check_mixed_slot_prach(fs, slot, start_symbol, end_symbol))
-            continue;
-          for (int f = 0; f < ra->num_fd_occasions; f++) { // fd occasions
-            ra_occasions_period[num_ra_occasions_period] =
-                (prach_occasion_info_t){.slot = slot,
-                                        .frame_info[0] = prach_info.x,
-                                        .frame_info[1] = n == 0 ? prach_info.y : prach_info.y2,
-                                        .start_symbol = start_symbol,
-                                        .fdm = f,
-                                        .format = temp_format};
-            LOG_D(NR_MAC,
-                  "RA occasion %d: slot %d start symbol %d fd occasion %d\n",
-                  num_ra_occasions_period,
-                  slot,
-                  start_symbol,
-                  f);
-            num_ra_occasions_period++;
-          }
-        }
-      }
-      sf++;
+  for (int t = 0; t < num_time_occ; t++) {
+    for (int f = 0; f < ra->num_fd_occasions; f++) { // fd occasions
+      const nr_prach_time_occasion_t *o = &time_occ[t];
+      ra_occasions_period[num_ra_occasions_period] = (prach_occasion_info_t){.slot = o->slot,
+                                                                             .frame_info[0] = prach_info.x,
+                                                                             .frame_info[1] = o->frame_idx == 0 ? prach_info.y : prach_info.y2,
+                                                                             .start_symbol = o->start_symbol,
+                                                                             .fdm = f,
+                                                                             .format = o->format};
+      LOG_D(NR_MAC, "RA occasion %d: slot %d start symbol %d fd occasion %d\n", num_ra_occasions_period, o->slot, o->start_symbol, f);
+      num_ra_occasions_period++;
     }
   }
+  AssertFatal(num_ra_occasions_period > 0, "no valid PRACH occasion for PRACH configuration index %d\n", ra->ra_config_index);
 
   int config_period = prach_info.x; // configuration period
   ra->association_periods = 1;

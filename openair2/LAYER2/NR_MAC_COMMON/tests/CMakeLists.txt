@@ -20,3 +20,8 @@ add_executable(test_ue_capability_bandwidth test_ue_capability_bandwidth.c)
 target_link_libraries(test_ue_capability_bandwidth PRIVATE MAC_NR_COMMON nr_common asn1_nr_rrc LOG minimal_lib m)
 add_dependencies(tests test_ue_capability_bandwidth)
 add_test(NAME test_ue_capability_bandwidth COMMAND test_ue_capability_bandwidth)
+
+add_executable(test_prach_occasions test_prach_occasions.c)
+target_link_libraries(test_prach_occasions PRIVATE MAC_NR_COMMON nr_common asn1_nr_rrc_hdrs LOG minimal_lib m)
+add_dependencies(tests test_prach_occasions)
+add_test(NAME test_prach_occasions COMMAND test_prach_occasions)
