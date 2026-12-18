@@ -66,21 +66,25 @@ static void schedule_ssb(frame_t frame,
   LOG_D(NR_MAC,"Scheduling ssb %d at frame %d and slot %d\n", i_ssb, frame, slot);
 }
 
+// The UE takes the REs of every transmitted SSB as not available for PDSCH (TS 38.214 §5.1.4), whatever beam
+// the PDSCH is on: reserve the SSB in the VRB maps of all beams of the slot
 static void fill_ssb_vrb_map(NR_COMMON_channels_t *cc,
                              int rbStart,
                              int ssb_subcarrier_offset,
                              uint16_t symStart,
                              int CC_id,
-                             int beam)
+                             int num_beams)
 {
   AssertFatal(*cc->ServingCellConfigCommon->ssbSubcarrierSpacing !=
               NR_SubcarrierSpacing_kHz240,
               "240kHZ subcarrier won't work with current VRB map because a single SSB might be across 2 slots\n");
 
-  uint16_t *vrb_map = cc[CC_id].vrb_map[beam];
   const int extra_prb = ssb_subcarrier_offset > 0;
-  for (int rb = 0; rb < 20 + extra_prb; rb++)
-    vrb_map[rbStart + rb] |= SL_to_bitmap(symStart % NR_SYMBOLS_PER_SLOT, 4);
+  for (int b = 0; b < num_beams; b++) {
+    uint16_t *vrb_map = cc[CC_id].vrb_map[b];
+    for (int rb = 0; rb < 20 + extra_prb; rb++)
+      vrb_map[rbStart + rb] |= SL_to_bitmap(symStart % NR_SYMBOLS_PER_SLOT, 4);
+  }
 }
 
 static int encode_mib(NR_BCCH_BCH_Message_t *mib, frame_t frame, uint8_t *buffer, int buf_size)
@@ -188,7 +192,8 @@ void schedule_nr_mib(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, nfapi_
                        offset_pointa,
                        mib_pdu,
                        cell->radio_config.spatial_stream_index[beam.idx]);
-          fill_ssb_vrb_map(cc, prb_offset, ssbSubcarrierOffset, ssb_start_symbol, 0, beam.idx);
+          const int num_beams = cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE ? cell->beam_info.config.beams_per_period : 1;
+          fill_ssb_vrb_map(cc, prb_offset, ssbSubcarrierOffset, ssb_start_symbol, 0, num_beams);
           if (IS_SA_MODE(get_softmodem_params())) {
             get_type0_PDCCH_CSS_config_parameters(&cell->type0_PDCCH_CSS_config[i_ssb],
                                                   frameP,
