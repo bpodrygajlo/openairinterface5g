@@ -557,6 +557,7 @@ static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
                                                          int curr_bwp,
                                                          int symbol_index,
                                                          int periodicity,
+                                                         int offset,
                                                          const NR_ServingCellConfigCommon_t *scc,
                                                          const nr_cell_sched_t *cell)
 {
@@ -568,7 +569,7 @@ static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
   *nzpcsi->powerControlOffsetSS = NR_NZP_CSI_RS_Resource__powerControlOffsetSS_db0;
   nzpcsi->scramblingID = *scc->physCellId;
   const frame_structure_t *fs = &cell->frame_structure;
-  set_csirs_periodicity(nzpcsi, id, periodicity, fs);
+  set_csirs_periodicity(nzpcsi, offset, periodicity, fs);
   nzpcsi->qcl_InfoPeriodicCSI_RS = calloc(1, sizeof(*nzpcsi->qcl_InfoPeriodicCSI_RS));
   *nzpcsi->qcl_InfoPeriodicCSI_RS = 0;
 
@@ -583,6 +584,7 @@ static void config_csirs(const NR_ServingCellConfigCommon_t *servingcellconfigco
                          int do_csirs,
                          int symbol_index,
                          int period,
+                         int offset,
                          int id)
 {
   if (do_csirs) {
@@ -601,7 +603,7 @@ static void config_csirs(const NR_ServingCellConfigCommon_t *servingcellconfigco
     if (!csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList)
       csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList = calloc(1, sizeof(*csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList));
     NR_NZP_CSI_RS_Resource_t *nzpcsi0 =
-        get_nzp_csi_rs_resource(id, num_dl_antenna_ports, curr_bwp, symbol_index, period, servingcellconfigcommon, cell);
+        get_nzp_csi_rs_resource(id, num_dl_antenna_ports, curr_bwp, symbol_index, period, offset, servingcellconfigcommon, cell);
     asn1cSeqAdd(&csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList->list, nzpcsi0);
 
     // Add NZP CSI-RS Resource ID: identifier used to reference one NZP-CSI-RS-Resource
@@ -3690,6 +3692,11 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
   int same_slot_index = (ssb_index % 2 == 0) ? (ssb_index + 1) : (ssb_index - 1);
   bool has_companion = (bitmap >> (63 - same_slot_index)) & 0x01;
   int symbol_index = has_companion ? ssb_index % 2 : 0;
+  // The CSI-RS of an SSB beam goes in that SSB's slot (after the SSBs, symbol per companion above):
+  // that slot always has room for this beam, whereas another slot may already carry as many beams
+  // as a period allows, e.g. the SSBs of other beams
+  const long band = *scc->downlinkConfigCommon->frequencyInfoDL->frequencyBandList.list.array[0];
+  const int ssb_slot = get_ssb_start_symbol(band, *scc->ssbSubcarrierSpacing, ssb_index) / NR_SYMBOLS_PER_SLOT;
   const int pdsch_AntennaPorts = config->pdsch_AntennaPorts.N1 * config->pdsch_AntennaPorts.N2 * config->pdsch_AntennaPorts.XP;
   config_csirs(scc,
                csi_MeasConfig,
@@ -3699,6 +3706,7 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
                config->do_CSIRS,
                symbol_index,
                pucch_res->periodicity,
+               ssb_slot % pucch_res->periodicity,
                ssb_index);
   config_csiim(config->do_CSIRS, pdsch_AntennaPorts, curr_bwp, csi_MeasConfig, ssb_index);
 
