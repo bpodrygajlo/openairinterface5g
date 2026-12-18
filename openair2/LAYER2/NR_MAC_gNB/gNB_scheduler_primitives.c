@@ -3852,7 +3852,9 @@ int beam_selection_procedures(nr_cell_sched_t *cell, NR_UE_info_t *UE)
     if (get_beam_from_ssbidx(cell, rsrp_report->r[k].resource_id) == UE->UE_beam_index)
       current_rsrp = rsrp_report->r[k].RSRP;
   }
-  int gap = (current_rsrp == INT_MAX) ? INT_MAX : best_rsrp - current_rsrp; // not in report -> force fastest switch
+  // not in the report: the current beam is at most as strong as the weakest reported one, which bounds the gap
+  // from below (0 with a single reported beam: no evidence that the current beam is weaker at all)
+  const int gap = best_rsrp - (current_rsrp != INT_MAX ? current_rsrp : rsrp_report->r[rsrp_report->nb - 1].RSRP);
 
   if (best_beam == hyst->candidate_beam_index)
     hyst->consecutive_count++;
