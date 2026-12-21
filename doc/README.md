@@ -69,6 +69,7 @@ More general information is available in the
 - [OAI-VNF and OAI-PNF](./nfapi.md): FAPI/nFAPI split, with general remarks on FAPI/nFAPI
 - [nFAPI internals](./NR_NFAPI_archi.md): VNF/PNF P5/P7 message processing and flowcharts
 - [NVIDIA Aerial and Foxconn](./Aerial_FAPI_Split_Tutorial.md): OAI L2 with the NVIDIA Aerial L1 over FAPI and a Foxconn RU
+- [Aerial beamforming with OAI O-RU](./Aerial_ORU_beamforming_tutorial.md): two concurrent beams with the Aerial L1, OAI L2, OAI nr-oru and FD-UEs, no radio hardware
 
 ### Hardware acceleration
 

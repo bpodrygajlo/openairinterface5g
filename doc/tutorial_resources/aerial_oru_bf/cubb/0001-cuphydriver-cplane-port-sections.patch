@@ -1,0 +1,90 @@
+diff --git a/cuPHY-CP/cuphydriver/src/common/fh.cpp b/cuPHY-CP/cuphydriver/src/common/fh.cpp
+index b5a0df6..776af11 100644
+--- a/cuPHY-CP/cuphydriver/src/common/fh.cpp
++++ b/cuPHY-CP/cuphydriver/src/common/fh.cpp
+@@ -2526,7 +2526,12 @@ int FhProxy::prepareCPlaneInfo(
+                 else if((channel_type == slot_command_api::channel_type::PDSCH ||
+                     channel_type == slot_command_api::channel_type::PDSCH_CSIRS))
+                 {
+-                    parsePortMask(prb_info.common.portMask,num_ap_indices,ap_index_list);
++                    // the sections of all PDSCH of this symbol share the messages: send each eAxC the sections of
++                    // the PDSCH using its port, not those of the first PDSCH
++                    uint64_t sections_port_mask = 0;
++                    for(auto i = start_section_index; i < section_index; i++)
++                        sections_port_mask |= prbs[slot_info.symbols[symbol_id][channel_type][beam_list_idx_v[i - start_section_index]]].common.portMask;
++                    parsePortMask(sections_port_mask,num_ap_indices,ap_index_list);
+                     read_ap_index_list = true;
+                 }
+                 else
+@@ -2543,10 +2548,14 @@ int FhProxy::prepareCPlaneInfo(
+                 }
+ 
+                 
++                // the messages are written over the sections they are built from: keep a copy
++                static thread_local std::vector<std::remove_reference_t<decltype(section_infos[0])>> src_sections;
++                src_sections.assign(&section_infos[start_section_index], &section_infos[section_index]);
+                 auto j = start_section_index;
+                 for(auto ap_index = 0; ap_index < num_ap_indices; ap_index++)
+                 {
+                     auto flow_index = (read_ap_index_list)? ap_index_list[ap_index] : ap_index;
++                    const auto message_start_index = j;
+                     int pdsch_csirs_beam_id_alternate = 0;
+                     int csirs_beam_list_idx = 0;
+                     for (auto i = start_section_index; i < section_index; i++)
+@@ -2580,13 +2589,24 @@ int FhProxy::prepareCPlaneInfo(
+                         //auto &prb_info = prbs[(*prb_index_list)[beam_list_idx]];
+                         auto &beams_array = (*prb_info).beams_array;
+                         size_t beams_array_size = (*prb_info).beams_array_size;
++                        // position of this eAxC among the ports of the PDSCH of the section
++                        size_t sect_ap_index = ap_index;
++                        size_t sect_num_ap_indices = num_ap_indices;
++                        if(read_ap_index_list)
++                        {
++                            const uint64_t sect_port_mask = prb_info->common.portMask;
++                            if(!(sect_port_mask & (1ULL << flow_index)))
++                                continue;
++                            sect_ap_index = __builtin_popcountll(sect_port_mask & ((1ULL << flow_index) - 1));
++                            sect_num_ap_indices = __builtin_popcountll(sect_port_mask);
++                        }
+ 
+                         uint16_t beam_id = 0;
+                         if(beams_array_size > 0)
+                         {
+-                            beams_array_size = std::min(beams_array_size, num_ap_indices);
+-                            auto beam_repeat_interval = num_ap_indices/beams_array_size;
+-                            beam_id = beams_array[ap_index/beam_repeat_interval];
++                            beams_array_size = std::min(beams_array_size, sect_num_ap_indices);
++                            auto beam_repeat_interval = sect_num_ap_indices/beams_array_size;
++                            beam_id = beams_array[sect_ap_index/beam_repeat_interval];
+                         }
+                         uint16_t beam_id_csirs = 0;
+                         uint16_t cur_beam_id = beam_id;
+@@ -2597,13 +2617,13 @@ int FhProxy::prepareCPlaneInfo(
+                             beam_id_csirs = (*beams_csirs_array)[ap_index/beam_repeat_interval];
+                         }
+ 
+-                        if(is_pdsch_csirs && i > start_section_index && section_infos[i].sect_1.reMask != section_infos[i-1].sect_1.reMask)
++                        if(is_pdsch_csirs && i > start_section_index && src_sections[i - start_section_index].sect_1.reMask != src_sections[i - start_section_index - 1].sect_1.reMask)
+                         {
+                             pdsch_csirs_beam_id_alternate = (++pdsch_csirs_beam_id_alternate) % 2;
+                             cur_beam_id = pdsch_csirs_beam_id_alternate == 1 ? beam_id_csirs : beam_id;
+                         }
+ 
+-                        memcpy(&section_infos[j], &section_infos[i], sizeof(section_template));
++                        memcpy(&section_infos[j], &src_sections[i - start_section_index], sizeof(section_template));
+                         if(prb_info->common.extType == ORAN_CMSG_SECTION_EXT_TYPE_11)
+                         {
+                             if (!pdsch_csirs_beam_id_alternate)
+@@ -2678,7 +2698,11 @@ int FhProxy::prepareCPlaneInfo(
+                          //NVLOGI_FMT(TAG, "C-Plane  channel type = {}, Start section number = {} ap_index = {} flow_index = {} frameId {}, subframeId {}, slotid {}", channel_type, j-1, ap_index, flow_index, slot_indication.oframe_id_, slot_indication.osfid_, slot_indication.oslotid_);
+                     }
+ 
+-                    message_template.sections = &section_infos[j - number_of_sections];
++                    const auto message_sections = j - message_start_index;
++                    if(message_sections == 0)
++                        continue;
++                    radio_app_hdr.numberOfSections = message_sections;
++                    message_template.sections = &section_infos[message_start_index];
+                     message_template.flow = flows[flow_index].handle;
+                     memcpy(&message_infos[message_index++], &message_template, sizeof(message_template));
+                 }

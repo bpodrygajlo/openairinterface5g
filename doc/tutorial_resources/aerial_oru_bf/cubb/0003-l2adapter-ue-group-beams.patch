@@ -1,0 +1,43 @@
+diff --git a/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi/scf_5g_slot_commands_pdsch_csirs.cpp b/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi/scf_5g_slot_commands_pdsch_csirs.cpp
+index 33b7bd9..0ed13e0 100644
+--- a/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi/scf_5g_slot_commands_pdsch_csirs.cpp
++++ b/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi/scf_5g_slot_commands_pdsch_csirs.cpp
+@@ -1123,7 +1123,37 @@ namespace scf_5g_fapi {
+                         auto& prb{prbs[*iter]};
+                         if (likely(!pm_enabled)) {
+                                 //NVLOGD_FMT(TAG, "{}:{} old prb.common.portMask {}", __FILE__, __LINE__, ue.rnti, static_cast<uint32_t>(prb.common.portMask), static_cast<uint64_t>(ue.dmrsPortBmsk), ue.scid);
+-                                prb.common.portMask |= calculate_dmrs_port_mask(ue.dmrsPortBmsk, ue.scid, ue.nlAbove16);
++                                const uint64_t ue_port_mask = calculate_dmrs_port_mask(ue.dmrsPortBmsk, ue.scid, ue.nlAbove16);
++                                if(bf_enabled && !mmimo_enabled && ue_port_mask != 0)
++                                {
++                                    // The UE joins the group of a UE with the same allocation, possibly on another
++                                    // beam: the C-plane takes the beam of a port from beams_array by the port position,
++                                    // so keep one beam per port and insert those of this UE at the position of its ports.
++                                    // A beam list may have more entries than ports (one per digital BF interface): a
++                                    // port then takes the entry at its proportional position.
++                                    beamid_array_t ue_beams;
++                                    size_t ue_beams_size = 0;
++                                    update_beam_list(ue_beams, ue_beams_size, pmi_bf_pdu, mmimo_enabled, prb, cell_index);
++                                    const uint64_t grp_port_mask = prb.common.portMask;
++                                    const size_t grp_ports = __builtin_popcountll(grp_port_mask);
++                                    const size_t ue_ports = __builtin_popcountll(ue_port_mask);
++                                    if(ue_beams_size > 0 && prb.beams_array_size > 0 && grp_ports + ue_ports <= prb.beams_array.size() &&
++                                       (grp_port_mask & ue_port_mask) == 0)
++                                    {
++                                        beamid_array_t merged;
++                                        size_t n = 0, g = 0, u = 0;
++                                        for(uint64_t m = grp_port_mask | ue_port_mask; m != 0; m &= m - 1)
++                                        {
++                                            if(ue_port_mask & m & -m)
++                                                merged[n++] = ue_beams[u++ * ue_beams_size / ue_ports];
++                                            else
++                                                merged[n++] = prb.beams_array[g++ * prb.beams_array_size / grp_ports];
++                                        }
++                                        std::copy(merged.begin(), merged.begin() + n, prb.beams_array.begin());
++                                        prb.beams_array_size = n;
++                                    }
++                                }
++                                prb.common.portMask |= ue_port_mask;
+                                 if(mmimo_enabled)
+                                 {
+                                     //NVLOGD_FMT(TAG, "{}:{} not pm_enabled ue.rnti {} prb_info.common.portMask {}, ue.dmrsPortBmsk {}, ue.scid {}", __FILE__, __LINE__, ue.rnti, static_cast<uint32_t>(prb.common.portMask), static_cast<uint64_t>(ue.dmrsPortBmsk), ue.scid);

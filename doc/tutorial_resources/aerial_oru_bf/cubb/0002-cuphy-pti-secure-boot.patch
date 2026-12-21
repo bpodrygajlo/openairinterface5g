@@ -1,0 +1,37 @@
+diff --git a/cuPHY/src/cuphy/cuphy_pti.cpp b/cuPHY/src/cuphy/cuphy_pti.cpp
+index 123b542..ae48119 100644
+--- a/cuPHY/src/cuphy/cuphy_pti.cpp
++++ b/cuPHY/src/cuphy/cuphy_pti.cpp
+@@ -63,22 +63,21 @@ void cuphy_pti_init(const char* nic_pci_addr)
+     snprintf(filename,1022,"/sys/bus/pci/devices/%s/resource0",nic_pci_addr);
+ 
+     int fd = open(filename, O_RDWR);
+-    if (fd < 0)
+-    {
+-        printf("Unable to open %s.  Must be run as root.\n",filename);
+-        exit(1);
+-    }
+-
+-    void* m = mmap(0, PCIE_BAR0_SIZE, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
++    void* m = fd < 0 ? reinterpret_cast<void*>(-1) : mmap(0, PCIE_BAR0_SIZE, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+     if (m == reinterpret_cast<void*>(-1))
+     {
++        // LOCAL PATCH: kernel lockdown (Secure Boot) refuses BAR mmap. The NIC PTP register only feeds
++        // the PTI timing statistics, so read a zeroed host buffer instead.
+         char err_string[3000];
+-        snprintf(err_string,2998,"Unable to mmap PCIE_BAR0 using %s",filename);
++        snprintf(err_string,2998,"Unable to mmap PCIE_BAR0 using %s, PTI GPU timer calibration disabled",filename);
+         perror(err_string);
+-        exit(1);
++        CHECK_CUDA(cudaHostAlloc(&m, PCIE_BAR0_SIZE, cudaHostAllocMapped | cudaHostAllocPortable));
++        memset(m, 0, PCIE_BAR0_SIZE);
++    }
++    else
++    {
++        CHECK_CUDA(cudaHostRegister(m, PCIE_BAR0_SIZE, cudaHostRegisterMapped | cudaHostRegisterPortable | cudaHostRegisterIoMemory));
+     }
+-
+-    CHECK_CUDA(cudaHostRegister(m, PCIE_BAR0_SIZE, cudaHostRegisterMapped | cudaHostRegisterPortable | cudaHostRegisterIoMemory));
+ 
+     uint64_t *h_ptpreg = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(m) + PTP_REG_ADDR_OFFSET);
+     CHECK_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ptpreg), const_cast<void*>(reinterpret_cast<volatile void*>(h_ptpreg)), 0));
