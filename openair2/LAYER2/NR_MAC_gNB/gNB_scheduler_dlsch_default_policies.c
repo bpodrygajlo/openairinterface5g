@@ -82,7 +82,7 @@ int nr_dl_tda_select_default(const gNB_MAC_INST *mac, const nr_cell_sched_t *cel
       bool tda_changed =
           tda_info.startSymbolIndex != orig->tda_info.startSymbolIndex || tda_info.nrOfSymbols != orig->tda_info.nrOfSymbols;
       if (tda_changed) {
-        uint16_t new_rbSize = check_dl_retx_feasibility(cand, tda, &tda_info, scc, dl_bwp->BWPSize);
+        uint16_t new_rbSize = check_dl_retx_feasibility(cand, tda, &tda_info, cell, dl_bwp->BWPSize);
         if (!new_rbSize) {
           cand->skipped = true;
           continue;

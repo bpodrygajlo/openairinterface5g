@@ -247,8 +247,11 @@ static NR_sched_pdsch_t allocate_sib1(nr_cell_sched_t *cell,
   if (success) {
     // Mark the corresponding RBs as used
     fill_pdcch_vrb_map(cell, pdcch, cce_index, aggregation_level, beam);
-    for (int rb = 0; rb < pdsch.rbSize; rb++)
-      vrb_map[pdsch.bwp_info.bwpStart + pdsch.rbStart + rb] |= SL_to_bitmap(tda_info->startSymbolIndex, tda_info->nrOfSymbols);
+    nr_mark_common_vrb(cell,
+                       beam,
+                       pdsch.bwp_info.bwpStart + pdsch.rbStart,
+                       pdsch.rbSize,
+                       SL_to_bitmap(tda_info->startSymbolIndex, tda_info->nrOfSymbols));
   } else {
     pdsch.tb_size = 0; // to signal we couldn't allocate TBS
     pdsch.time_domain_allocation = -1;
@@ -608,10 +611,11 @@ static void other_sib_sched_control(nr_cell_sched_t *cell,
   bool success = update_rb_mcs_tbs(&sched_pdsch_otherSI, num_total_bytes, vrb_map);
   AssertFatal(success, "Couldn't allocate TBS for other SIB\n");
 
-  for (int rb = 0; rb < sched_pdsch_otherSI.rbSize; rb++) {
-    vrb_map[sched_pdsch_otherSI.bwp_info.bwpStart + sched_pdsch_otherSI.rbStart + rb] |=
-        SL_to_bitmap(tda_info.startSymbolIndex, tda_info.nrOfSymbols);
-  }
+  nr_mark_common_vrb(cell,
+                     beam.idx,
+                     sched_pdsch_otherSI.bwp_info.bwpStart + sched_pdsch_otherSI.rbStart,
+                     sched_pdsch_otherSI.rbSize,
+                     SL_to_bitmap(tda_info.startSymbolIndex, tda_info.nrOfSymbols));
 
   int pdu_index = cell->pdu_index++;
   nfapi_nr_dl_tti_request_body_t *dl_req = &DL_req->dl_tti_request_body;

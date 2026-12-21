@@ -1859,6 +1859,21 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
               MACRLC_BF_METHOD " \"das\" is not supported with a split L1: the PNF has no " MACRLC_LIST
               " section to read it from\n");
   config.num_ssb_beams = num_ssb_beams;
+  /* Aerial maps the common channels of every beam to its first ports and a PDSCH to the ports of its DMRS:
+   * concurrent beams of a slot share the common channels' REs, and beam slot b takes DMRS CDM group b for UE
+   * PDSCH. Type 1 DMRS with one front-loaded symbol has 2 CDM groups of 2 ports. All UE PDSCH with DCI 1_1
+   * declare both CDM groups, as the L1 derives the TBS of a group of PDSCH sharing an allocation from one of them. */
+  config.beam_config.beam_ports_by_dmrs =
+      NFAPI_MODE == NFAPI_MODE_AERIAL && config.beam_config.beam_id_to_ru && config.beam_config.beams_per_period > 1;
+  if (config.beam_config.beam_ports_by_dmrs) {
+    const nr_pdsch_AntennaPorts_t *ap = &config.pdsch_AntennaPorts;
+    AssertFatal(config.beam_config.beams_per_period == 2 && ap->N1 * ap->N2 * ap->XP <= 2,
+                "Aerial with beam IDs to the RU: concurrent beams take one DMRS CDM group each, so at most 2 beams per "
+                "period of at most 2 PDSCH antenna ports (%d beams of %d ports)\n",
+                config.beam_config.beams_per_period,
+                ap->N1 * ap->N2 * ap->XP);
+    LOG_I(GNB_APP, "Concurrent beams share the common channels, UE PDSCH of beam slot b on DMRS CDM group b\n");
+  }
   LOG_I(GNB_APP,
         "Beamforming method %s: %d beams per period, beam duration %d slot(s), %d static beam(s), %d digital beam(s)\n",
         *gpd(macrlc_p, macrlc_np, MACRLC_BF_METHOD)->strptr,

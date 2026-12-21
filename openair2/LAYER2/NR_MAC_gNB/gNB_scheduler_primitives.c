@@ -372,6 +372,42 @@ NR_pdsch_dmrs_t get_dl_dmrs_params(const NR_ServingCellConfigCommon_t *scc,
   return dmrs;
 }
 
+// DMRS ports of Table 7.3.1.2.2-1 of TS 38.212 (type 1, maxLength 1) by antenna ports value
+static const uint8_t dmrs_ports_type1_len1[12] = {0x1, 0x2, 0x3, 0x1, 0x2, 0x4, 0x8, 0x3, 0xc, 0x7, 0xf, 0x5};
+
+// DMRS of a UE PDSCH on beam slot beam_idx. With beam_ports_by_dmrs, a PDSCH scheduled by DCI 1_1 takes the ports of
+// DMRS CDM group beam_idx (antenna ports values 3, 7 for beam slot 0 and 5, 8 for beam slot 1 in Table 7.3.1.2.2-1)
+// with no data in either CDM group: PDSCHs of both beam slots can share RBs, and the L1 puts those in one UE group
+// with one DMRS configuration. The DMRS overhead, hence the TBS, does not depend on the beam slot. A PDSCH scheduled by
+// DCI 1_0 stays on port 0, commit_alloc() reserves its RBs in all beams.
+NR_pdsch_dmrs_t nr_get_ue_dl_dmrs_params(const nr_cell_sched_t *cell,
+                                         const NR_UE_DL_BWP_t *dl_bwp,
+                                         const NR_tda_info_t *tda_info,
+                                         int layers,
+                                         int beam_idx)
+{
+  NR_pdsch_dmrs_t dmrs = get_dl_dmrs_params(cell->common_channels.ServingCellConfigCommon, dl_bwp, tda_info, layers);
+  if (!cell->beam_info.config.beam_ports_by_dmrs || dl_bwp->dci_format == NR_DL_DCI_FORMAT_1_0)
+    return dmrs;
+  AssertFatal(beam_idx < 2 && layers <= 2 && dmrs.dmrsConfigType == NFAPI_NR_DMRS_TYPE1,
+              "beam slot %d with %d layers: DMRS type 1 has 2 CDM groups of 2 ports\n",
+              beam_idx,
+              layers);
+  static const uint8_t ports_id[2][2] = {{3, 7}, {5, 8}};
+  dmrs.dmrs_ports_id = ports_id[beam_idx][layers - 1];
+  dmrs.numDmrsCdmGrpsNoData = 2;
+  dmrs.N_PRB_DMRS = dmrs.numDmrsCdmGrpsNoData * 6;
+  return dmrs;
+}
+
+// Bitmap of the DMRS ports of a PDSCH
+uint16_t nr_get_dl_dmrs_ports(const NR_pdsch_dmrs_t *dmrs, int layers)
+{
+  if (dmrs->dmrsConfigType == NFAPI_NR_DMRS_TYPE1 && dmrs->dmrs_ports_id < sizeofArray(dmrs_ports_type1_len1))
+    return dmrs_ports_type1_len1[dmrs->dmrs_ports_id];
+  return (1 << layers) - 1; // get_dl_dmrs_params() takes the first ports
+}
+
 NR_ControlResourceSet_t *get_coreset(nr_cell_sched_t *cell,
                                      NR_ServingCellConfigCommon_t *scc,
                                      NR_BWP_DownlinkDedicated_t *bwp_dedicated,
@@ -605,14 +641,26 @@ int get_cce_index(const nr_cell_sched_t *cell,
   return CCEIndex;
 }
 
+// Marks RBs [rb_start, rb_start + nrb) on the symbols of a common channel on beam slot beam_idx as used: in the VRB
+// maps of all beam slots if the common channels of the beams share the L1 ports (beam_ports_by_dmrs)
+void nr_mark_common_vrb(nr_cell_sched_t *cell, int beam_idx, int rb_start, int nrb, uint16_t symbols)
+{
+  const NR_beam_config_t *bc = &cell->beam_info.config;
+  const int b0 = bc->beam_ports_by_dmrs ? 0 : beam_idx;
+  const int b1 = bc->beam_ports_by_dmrs ? bc->beams_per_period : beam_idx + 1;
+  for (int b = b0; b < b1; b++) {
+    uint16_t *vrb_map = cell->common_channels.vrb_map[b];
+    for (int rb = rb_start; rb < rb_start + nrb; rb++)
+      vrb_map[rb] |= symbols;
+  }
+}
+
 void fill_pdcch_vrb_map(nr_cell_sched_t *cell,
                         NR_sched_pdcch_t *pdcch,
                         int first_cce,
                         int aggregation,
                         int beam)
 {
-  uint16_t *vrb_map = cell->common_channels.vrb_map[beam];
-
   int N_rb = pdcch->n_rb; // nb of rbs of coreset per symbol
   int L = pdcch->RegBundleSize;
   int R = pdcch->InterleaverSize;
@@ -625,8 +673,7 @@ void fill_pdcch_vrb_map(nr_cell_sched_t *cell,
   for (int j=first_cce; j<first_cce+aggregation; j++) { // loop over CCEs
     for (int k=6*j/L; k<(6*j/L+6/L); k++) { // loop over REG bundles
       int f = cce_to_reg_interleaving(R, k, n_shift, C, L, N_regs);
-      for(int rb=0; rb<B_rb; rb++) // loop over the RBs of the bundle
-        vrb_map[pdcch->BWPStart + f*B_rb + rb] |= SL_to_bitmap(pdcch->StartSymbolIndex, N_symb);
+      nr_mark_common_vrb(cell, beam, pdcch->BWPStart + f * B_rb, B_rb, SL_to_bitmap(pdcch->StartSymbolIndex, N_symb));
     }
   }
 }
@@ -3451,7 +3498,6 @@ void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t f
             LOG_W(NR_MAC, "%d.%d: no beam left for CSI-RS resource %ld (beam %d), not sent\n", frame, slot, res_id, csi_beam);
             continue;
           }
-          uint16_t *vrb_map = cell->common_channels.vrb_map[beam_csi.idx];
 
           const uint16_t fapi_beam = convert_to_fapi_beam(csi_beam, &cell->beam_info);
           const nr_pdsch_AntennaPorts_t *p = &cell->radio_config.pdsch_AntennaPorts;
@@ -3472,8 +3518,7 @@ void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t f
                                                   dl_bwp,
                                                   beam_csi.idx * num_max_csi_ports,
                                                   fapi_beam);
-          for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-            vrb_map[rb] |= sym_bitmap;
+          nr_mark_common_vrb(cell, beam_csi.idx, csirs_pdu_rel15->start_rb, csirs_pdu_rel15->nr_of_rbs, sym_bitmap);
           dl_req->nPDUs++;
         }
       }

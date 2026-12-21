@@ -1891,9 +1891,7 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
 
   // Mark the corresponding symbols RBs as used
   fill_pdcch_vrb_map(cell, &sched_ctrl->sched_pdcch, CCEIndex, aggregation_level, beam.idx);
-  for (int rb = 0; rb < rbSize; rb++) {
-    vrb_map[bwp_info.bwpStart + rb + rbStart] |= msg2_mask;
-  }
+  nr_mark_common_vrb(cell, beam.idx, bwp_info.bwpStart + rbStart, rbSize, msg2_mask);
 
   // In CFRA: in Msg3 handling, will unconditionally mark succeeded
   ra->ra_state = nrRA_WAIT_Msg3;
@@ -2173,9 +2171,7 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
                        CCEIndex,
                        aggregation_level,
                        beam.idx);
-    for (int rb = 0; rb < rbSize; rb++) {
-      vrb_map[bwp_info.bwpStart + rb + rbStart] |= msg4_mask;
-    }
+    nr_mark_common_vrb(cell, beam.idx, bwp_info.bwpStart + rbStart, rbSize, msg4_mask);
 
     ra->ra_state = nrRA_WAIT_Msg4_MsgB_ACK;
     LOG_I(NR_MAC,

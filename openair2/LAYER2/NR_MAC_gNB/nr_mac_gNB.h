@@ -221,6 +221,10 @@ typedef struct {
   nr_bf_method_e bf_method;
   /// beam IDs are consumed by the RU or the fronthaul rather than resolved by L1
   bool beam_id_to_ru;
+  /// the L1 puts the common channels of all beams on its first ports, and a PDSCH on the ports of its DMRS
+  /// (Aerial): the concurrent beams of a slot share the REs of the common channels, while beam slot b takes the
+  /// DMRS ports of CDM group b, hence its own ports, for UE PDSCH
+  bool beam_ports_by_dmrs;
 } NR_beam_config_t;
 
 /// Max number of physical RU antenna ports the gNB can be configured with.

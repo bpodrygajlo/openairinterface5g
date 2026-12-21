@@ -597,8 +597,7 @@ void schedule_nr_pcch(gNB_MAC_INST *mac,
 
   const uint16_t slbitmap = SL_to_bitmap(pdsch_pcch.tda_info.startSymbolIndex, pdsch_pcch.tda_info.nrOfSymbols);
   const int bwp_start = pdsch_pcch.bwp_info.bwpStart;
-  for (int rb = 0; rb < pdsch_pcch.rbSize; rb++)
-    vrb_map[rb + pdsch_pcch.rbStart + bwp_start] |= slbitmap;
+  nr_mark_common_vrb(cell, beam.idx, pdsch_pcch.rbStart + bwp_start, pdsch_pcch.rbSize, slbitmap);
 
   /* Build NFAPI DL_TTI.request and TX_DATA.request entries for PCCH:
    * - SCF/NFAPI DL_TTI PDCCH/PDSCH PDUs for P-RNTI (DCI 1_0)

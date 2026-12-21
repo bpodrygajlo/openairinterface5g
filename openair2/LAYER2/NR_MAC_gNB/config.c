@@ -1071,7 +1071,9 @@ void free_ul_vrb_map(nr_cell_sched_t *cell)
   int num_beams = 1;
   if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE)
     num_beams = cell->beam_info.config.beams_per_period;
-  for (int i = 0; i < num_beams; i++)
+  // with beam_ports_by_dmrs, all beams alias the map of beam 0
+  const int num_maps = cell->beam_info.config.beam_ports_by_dmrs ? 1 : num_beams;
+  for (int i = 0; i < num_maps; i++)
     free(cell->common_channels.vrb_map_UL[i]);
 }
 
@@ -1111,6 +1113,12 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
   if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE)
     num_beams = cell->beam_info.config.beams_per_period;
   for (int i = 0; i < num_beams; i++) {
+    // concurrent beams on Aerial get their own ports only for UE PDSCH (beam_ports_by_dmrs): in UL, all beams share
+    // the REs
+    if (i > 0 && cell->beam_info.config.beam_ports_by_dmrs) {
+      cell->common_channels.vrb_map_UL[i] = cell->common_channels.vrb_map_UL[0];
+      continue;
+    }
     cell->common_channels.vrb_map_UL[i] = calloc(size * MAX_BWP_SIZE, sizeof(uint16_t));
     AssertFatal(cell->common_channels.vrb_map_UL[i], "could not allocate memory for cell->common_channels.vrb_map_UL[%d]\n", i);
   }

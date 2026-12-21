@@ -243,6 +243,7 @@ int find_pdcch_candidate(const nr_cell_sched_t *cell,
                          const NR_ControlResourceSet_t *coreset,
                          uint32_t Y);
 
+void nr_mark_common_vrb(nr_cell_sched_t *cell, int beam_idx, int rb_start, int nrb, uint16_t symbols);
 void fill_pdcch_vrb_map(nr_cell_sched_t *cell,
                         NR_sched_pdcch_t *pdcch,
                         int first_cce,
@@ -401,6 +402,12 @@ void handle_nr_srs_toa_vendor_ext_measurements(gNB_MAC_INST *nrmac,
 
 void find_SSB_and_RO_available(nr_cell_sched_t *cell);
 
+NR_pdsch_dmrs_t nr_get_ue_dl_dmrs_params(const nr_cell_sched_t *cell,
+                                         const NR_UE_DL_BWP_t *dl_bwp,
+                                         const NR_tda_info_t *tda_info,
+                                         int layers,
+                                         int beam_idx);
+uint16_t nr_get_dl_dmrs_ports(const NR_pdsch_dmrs_t *dmrs, int layers);
 NR_pdsch_dmrs_t get_dl_dmrs_params(const NR_ServingCellConfigCommon_t *scc,
                                    const NR_UE_DL_BWP_t *BWP,
                                    const NR_tda_info_t *tda_info,
@@ -493,7 +500,7 @@ float dl_pf_weight(int mcs, int mcs_table, int nrOfLayers, float avg_throughput)
 uint16_t check_dl_retx_feasibility(const nr_dl_candidate_t *cand,
                                    int tda,
                                    const NR_tda_info_t *tda_info,
-                                   const NR_ServingCellConfigCommon_t *scc,
+                                   const nr_cell_sched_t *cell,
                                    uint16_t max_rbSize);
 bool nr_dl_validate_cce_pucch(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand);
 bool commit_alloc(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand);

@@ -598,14 +598,15 @@ static int compare_beam_idx(const void *a, const void *b)
 uint16_t check_dl_retx_feasibility(const nr_dl_candidate_t *cand,
                                    int tda,
                                    const NR_tda_info_t *tda_info,
-                                   const NR_ServingCellConfigCommon_t *scc,
+                                   const nr_cell_sched_t *cell,
                                    uint16_t max_rbSize)
 {
   NR_UE_sched_ctrl_t *sched_ctrl = &cand->UE->UE_sched_ctrl;
   NR_UE_DL_BWP_t *dl_bwp = &cand->UE->current_DL_BWP;
   const NR_sched_pdsch_t *orig = &sched_ctrl->harq_processes[cand->retx_harq_pid].sched_pdsch;
 
-  NR_pdsch_dmrs_t dmrs = get_dl_dmrs_params(scc, dl_bwp, tda_info, orig->nrOfLayers);
+  // the beam is not allocated yet, but the DMRS overhead does not depend on it
+  NR_pdsch_dmrs_t dmrs = nr_get_ue_dl_dmrs_params(cell, dl_bwp, tda_info, orig->nrOfLayers, 0);
   uint32_t new_tbs;
   uint16_t new_rbSize;
   bool ok = nr_find_nb_rb(orig->Qm,
@@ -680,10 +681,22 @@ bool nr_dl_validate_cce_pucch(const nr_dl_sched_params_t *params, nr_dl_candidat
 // have already been set. Returns false if validation fails (UE should be skipped).
 bool commit_alloc(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand)
 {
+  int beam = cand->alloc_beam_idx;
+  // With beam_ports_by_dmrs, DCI 1_0 has no antenna ports field: the PDSCH is on DMRS port 0, hence on the ports of
+  // the common channels, and needs its RBs free in the maps of all beams
+  const NR_beam_config_t *bc = &params->cell->beam_info.config;
+  const bool common_ports = bc->beam_ports_by_dmrs && cand->UE->current_DL_BWP.dci_format == NR_DL_DCI_FORMAT_1_0;
+  if (common_ports) {
+    for (int b = 0; b < bc->beams_per_period; b++) {
+      for (int rb = 0; rb < cand->sched_pdsch.rbSize; rb++) {
+        if (params->vrb_map[b][cand->sched_pdsch.rbStart + rb + cand->bwp_start] & cand->alloc_slbitmap)
+          return false;
+      }
+    }
+  }
+
   if (!nr_dl_validate_cce_pucch(params, cand))
     return false;
-
-  int beam = cand->alloc_beam_idx;
 
   /* Mark CCE as used so subsequent UEs in the same slot see it as taken */
   fill_pdcch_vrb_map(params->cell,
@@ -692,6 +705,14 @@ bool commit_alloc(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand)
                      cand->alloc_aggregation_level,
                      beam);
 
+  if (common_ports) {
+    nr_mark_common_vrb(params->cell,
+                       beam,
+                       cand->sched_pdsch.rbStart + cand->bwp_start,
+                       cand->sched_pdsch.rbSize,
+                       cand->alloc_slbitmap);
+    return true;
+  }
   uint16_t *vrb_map = params->vrb_map[beam];
   for (int rb = 0; rb < cand->sched_pdsch.rbSize; rb++)
     vrb_map[cand->sched_pdsch.rbStart + rb + cand->bwp_start] |= cand->alloc_slbitmap;
@@ -722,7 +743,6 @@ static void nr_dl_schedule(gNB_MAC_INST *mac,
 {
   frame_t frame = pp_pdsch->frame;
   slot_t slot = pp_pdsch->slot;
-  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   int slots_per_frame = cell->frame_structure.numb_slots_frame;
 
   /* Step 1: Collect candidates */
@@ -829,8 +849,10 @@ static void nr_dl_schedule(gNB_MAC_INST *mac,
       sched_pdsch.ant_port_idx = harq_pdsch.ant_port_idx;
       bool tda_changed = sched_pdsch.tda_info.startSymbolIndex != harq_pdsch.tda_info.startSymbolIndex
                          || sched_pdsch.tda_info.nrOfSymbols != harq_pdsch.tda_info.nrOfSymbols;
-      if (tda_changed)
-        sched_pdsch.dmrs_parms = get_dl_dmrs_params(scc, dl_bwp, &sched_pdsch.tda_info, sched_pdsch.nrOfLayers);
+      // with beam_ports_by_dmrs, the DMRS ports follow the beam slot of this transmission
+      if (tda_changed || cell->beam_info.config.beam_ports_by_dmrs)
+        sched_pdsch.dmrs_parms =
+            nr_get_ue_dl_dmrs_params(cell, dl_bwp, &sched_pdsch.tda_info, sched_pdsch.nrOfLayers, cand->alloc_beam_idx);
       else
         sched_pdsch.dmrs_parms = harq_pdsch.dmrs_parms;
     } else {
@@ -839,7 +861,7 @@ static void nr_dl_schedule(gNB_MAC_INST *mac,
       int mcs = sched_pdsch.mcs;
       uint8_t Qm = nr_get_Qm_dl(mcs, dl_bwp->mcsTableIdx);
       uint16_t R = nr_get_code_rate_dl(mcs, dl_bwp->mcsTableIdx);
-      NR_pdsch_dmrs_t dmrs = get_dl_dmrs_params(scc, dl_bwp, &sched_pdsch.tda_info, l);
+      NR_pdsch_dmrs_t dmrs = nr_get_ue_dl_dmrs_params(cell, dl_bwp, &sched_pdsch.tda_info, l, cand->alloc_beam_idx);
 
       sched_pdsch.R = R;
       sched_pdsch.Qm = Qm;
@@ -952,7 +974,7 @@ nfapi_nr_dl_tti_pdsch_pdu_rel15_t *prepare_pdsch_pdu(nfapi_nr_dl_tti_request_pdu
   pdsch_pdu->SCID = dmrs_parms->n_scid;
   pdsch_pdu->dlDmrsScramblingId = dmrs_parms->scrambling_id;
   pdsch_pdu->numDmrsCdmGrpsNoData = dmrs_parms->numDmrsCdmGrpsNoData;
-  pdsch_pdu->dmrsPorts = (1 << sched_pdsch->nrOfLayers) - 1;  // FIXME with a better implementation
+  pdsch_pdu->dmrsPorts = nr_get_dl_dmrs_ports(dmrs_parms, sched_pdsch->nrOfLayers);
   // Pdsch Allocation in frequency domain
   pdsch_pdu->resourceAlloc = sched_pdsch->alloc_type;
   if (sched_pdsch->alloc_type == PDSCH_TYPE1) {
@@ -990,7 +1012,10 @@ nfapi_nr_dl_tti_pdsch_pdu_rel15_t *prepare_pdsch_pdu(nfapi_nr_dl_tti_request_pdu
   // Precoding and beamforming
   pdsch_pdu->precodingAndBeamforming.num_prgs = 1;
   pdsch_pdu->precodingAndBeamforming.prg_size = pdsch_pdu->rbSize;
-  pdsch_pdu->precodingAndBeamforming.prgs_list[0].pm_idx = sched_pdsch->pm_index;
+  // with beam_ports_by_dmrs, layer l goes to DMRS port l unprecoded: the L1 precodes onto its first ports, not those of
+  // the beam slot
+  const bool unprecoded = cell->beam_info.config.beam_ports_by_dmrs;
+  pdsch_pdu->precodingAndBeamforming.prgs_list[0].pm_idx = unprecoded ? 0 : sched_pdsch->pm_index;
   pdsch_pdu->precodingAndBeamforming.dig_bf_interfaces = pdsch_pdu->param_v4.spatialStreamsCw[0].numSpatialStreamIndices;
   for (int i = 0; i < pdsch_pdu->param_v4.spatialStreamsCw[0].numSpatialStreamIndices; i++)
     pdsch_pdu->precodingAndBeamforming.prgs_list[0].dig_bf_interface_list[i].beam_idx = beam_index;
