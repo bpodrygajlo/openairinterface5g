@@ -10,3 +10,9 @@ add_test(NAME test_nr_csi_im COMMAND test_nr_csi_im)
 add_executable(test_nr_trs_cfo_filter test_nr_trs_cfo_filter.c)
 add_dependencies(tests test_nr_trs_cfo_filter)
 add_test(NAME test_nr_trs_cfo_filter COMMAND test_nr_trs_cfo_filter)
+add_executable(test_nr_pucch3_tx test_nr_pucch3_tx.c)
+target_link_libraries(test_nr_pucch3_tx PRIVATE
+  -Wl,--start-group PHY_NR_UE PHY_NR_COMMON crc_byte -Wl,--end-group
+  ds minimal_lib m)
+add_dependencies(tests test_nr_pucch3_tx)
+add_test(NAME test_nr_pucch3_tx COMMAND test_nr_pucch3_tx ${CMAKE_CURRENT_SOURCE_DIR}/pucch3_tx_vectors.txt)

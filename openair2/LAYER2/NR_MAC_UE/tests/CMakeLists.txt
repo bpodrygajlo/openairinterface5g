@@ -18,3 +18,9 @@ target_link_libraries(test_nr_sl_slot_bitmap PRIVATE nr_sl_slot_bitmap)
 add_dependencies(tests test_nr_sl_slot_bitmap)
 add_test(NAME test_nr_sl_slot_bitmap
   COMMAND ./test_nr_sl_slot_bitmap)
+
+add_executable(test_nr_ue_dai test_nr_ue_dai.cpp)
+target_link_libraries(test_nr_ue_dai PRIVATE GTest::gtest)
+add_dependencies(tests test_nr_ue_dai)
+add_test(NAME test_nr_ue_dai
+  COMMAND ./test_nr_ue_dai)

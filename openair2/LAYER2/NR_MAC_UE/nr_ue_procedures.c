@@ -20,6 +20,7 @@
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include "LAYER2/NR_MAC_UE/phy_sch_processing_time.h"
+#include "LAYER2/NR_MAC_UE/nr_ue_dai.h"
 #include "common/utils/nr/nr_common.h"
 #include "openair2/NR_UE_PHY_INTERFACE/NR_Packet_Drop.h"
 
@@ -83,18 +84,20 @@ static const int sequence_cyclic_shift_2_harq_ack_bits[4]
 
 static int get_pucch0_mcs(const int O_ACK, const int O_SR, const int ack_payload, const int sr_payload)
 {
+  // ack_payload holds o_0 at bit 0, the tables are indexed by (o_0, o_1) with o_0 as the most significant bit
+  const int ack2 = ((ack_payload & 1) << 1) | ((ack_payload >> 1) & 1);
   int mcs = 0;
   if (O_SR == 0 || sr_payload == 0) { /* only ack is transmitted TS 36.213 9.2.3 UE procedure for reporting HARQ-ACK */
     if (O_ACK == 1)
       mcs = sequence_cyclic_shift_1_harq_ack_bit[ack_payload & 0x1]; /* only harq of 1 bit */
     else
-      mcs = sequence_cyclic_shift_2_harq_ack_bits[ack_payload & 0x3]; /* only harq with 2 bits */
+      mcs = sequence_cyclic_shift_2_harq_ack_bits[ack2]; /* only harq with 2 bits */
   } else { /* SR + eventually ack are transmitted TS 36.213 9.2.5.1 UE procedure for multiplexing HARQ-ACK or CSI and SR */
     if (sr_payload == 1) { /* positive scheduling request */
       if (O_ACK == 1)
         mcs = sequence_cyclic_shift_1_harq_ack_bit_positive_sr[ack_payload & 0x1]; /* positive SR and harq of 1 bit */
       else if (O_ACK == 2)
-        mcs = sequence_cyclic_shift_2_harq_ack_bits_positive_sr[ack_payload & 0x3]; /* positive SR and harq with 2 bits */
+        mcs = sequence_cyclic_shift_2_harq_ack_bits_positive_sr[ack2]; /* positive SR and harq with 2 bits */
       else
         mcs = 0; /* only positive SR */
     }
@@ -491,20 +494,13 @@ static void set_harq_status(NR_UE_MAC_INST_t *mac,
       if (harq->active &&
           harq->ul_frame == current_harq->ul_frame &&
           harq->ul_slot == current_harq->ul_slot) {
-        // highest_dai is the largest cumulative dai in the set of HARQ allocations for a given slot
-        if (harq->dai_cumul > highest_dai)
-          highest_dai = harq->dai_cumul - 1;
+        // highest_dai is the largest cumulative dai (0-based) in the set of HARQ allocations for a given slot
+        highest_dai = max(highest_dai, harq->dai_cumul - 1);
       }
     }
   }
 
-  current_harq->dai_cumul = temp_dai + 1;  // DAI = 0 (temp_dai) corresponds to 1st assignment and so on
-  // if temp_dai is less or equal than cumulative highest dai for given slot
-  // it's an indication dai was reset due to modulo 4 operation
-  if (temp_dai <= highest_dai) {
-    int mod4_count = (highest_dai + 1) / 4; // to take into account how many times dai wrapped up (modulo 4)
-    current_harq->dai_cumul += (mod4_count * 4);
-  }
+  current_harq->dai_cumul = nr_ue_dai_cumul(temp_dai, highest_dai) + 1; // dai_cumul counts from 1
   LOG_D(NR_MAC,
         "Setting harq_status for harq_id %d, dl %d.%d, sched ul %d.%d fb time %d total dai %d\n",
         harq_id,
@@ -2649,7 +2645,9 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
     pucch->pucch_resource = acknack_resource;
     LOG_D(MAC, "frame %d slot %d pucch acknack payload %d\n", frame, slot, o_ACK);
   }
-  pucch->ack_payload = reverse_bits(o_ACK, number_harq_feedback);
+  // HARQ-ACK codebook bit o_i at bit i: the first UCI bit a_0 of PUCCH formats 2-4 and PUSCH (TS 38.212 6.3.1.1),
+  // b(0) of PUCCH format 1 (TS 38.211 6.3.2.4.1)
+  pucch->ack_payload = o_ACK;
   pucch->n_harq = number_harq_feedback;
 
   return (number_harq_feedback > 0);
@@ -2659,7 +2657,11 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
    \brief This function schedules a positive or negative SR for schedulingRequestID sr_id
           depending on the presence of any active SR and the prohibit timer.
           If the max number of retransmissions is reached, it triggers a new RA  */
-static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot, NR_SchedulingRequestId_t sr_id)
+static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac,
+                        frame_t frame,
+                        slot_t slot,
+                        NR_SchedulingRequestId_t sr_id,
+                        NR_PUCCH_Resource_t *sr_pucch)
 {
   // no UL-SCH resources available for this tti && UE has a valid PUCCH resources for SR configuration for this tti
   NR_UE_SCHEDULING_INFO *si = &mac->scheduling_info;
@@ -2678,8 +2680,13 @@ static int nr_ue_get_SR(NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot, NR_Sc
         sr_id, // todo
         nr_timer_is_active(&sr_info->prohibitTimer));
 
-  // TODO check if the PUCCH resource for the SR transmission occasion does not overlap with a UL-SCH resource
   if (!sr_info->pending || nr_timer_is_active(&sr_info->prohibitTimer))
+    return 0;
+
+  // the SR is neither signalled nor counted on a PUCCH resource overlapping a UL-SCH resource (TS 38.321 5.4.4)
+  int start, nr_of_symbols;
+  get_pucch_start_symbol_length(sr_pucch, &start, &nr_of_symbols);
+  if (nr_ue_ulsch_overlap(mac, frame, slot, start, nr_of_symbols))
     return 0;
 
   if (sr_info->counter < sr_info->maxTransmissions) {
@@ -2740,7 +2747,7 @@ bool trigger_periodic_scheduling_request(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *p
       pucch->pucch_resource = sr_pucch;
       pucch->n_sr = 1;
       /* sr_payload = 1 means that this is a positive SR, sr_payload = 0 means that it is a negative SR */
-      int ret = nr_ue_get_SR(mac, frame, slot, sr_Config->schedulingRequestID);
+      int ret = nr_ue_get_SR(mac, frame, slot, sr_Config->schedulingRequestID, sr_pucch);
       if (ret < 0) {
         memset(pucch, 0, sizeof(*pucch));
         return false;
