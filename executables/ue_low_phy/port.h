@@ -281,6 +281,8 @@ int ue_low_phy_client_tx_prach(ue_low_phy_client_t *c,
 /// early as its content is known (e.g. one that cannot carry UL when scheduling it):
 /// the host ends a burst only once the slot after it is complete.
 void ue_low_phy_client_slot_done(ue_low_phy_client_t *c, uint64_t abs_slot, uint32_t used_symbols, int prach, uint32_t ta_samples);
+/// true: posting abs_slot does not wait
+bool ue_low_phy_client_has_room(ue_low_phy_client_t *c, uint64_t abs_slot);
 /// As ue_low_phy_client_slot_done(), but never waits: false (nothing written) without room.
 bool ue_low_phy_client_try_slot_done(ue_low_phy_client_t *c, uint64_t abs_slot, uint32_t used_symbols, int prach, uint32_t ta_samples);
 

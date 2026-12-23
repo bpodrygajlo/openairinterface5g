@@ -25,6 +25,7 @@
 #include "PHY/MODULATION/nr_modulation.h"
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
+#include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/TOOLS/tools_defs.h"
@@ -868,6 +869,7 @@ int main(int argc, char *argv[])
 
   fapi_nr_ul_config_request_t ul_config[MAX_NUM_UE] = {0};
   nr_phy_data_tx_t phy_data[MAX_NUM_UE] = {0};
+  nr_ue_sch_encoding_t encoding = {0};
   UE_nr_rxtx_proc_t UE_proc[MAX_NUM_UE] = {0};
 
   int ret = 1;
@@ -1066,6 +1068,7 @@ int main(int argc, char *argv[])
           c16_t *tx[UE[u]->frame_parms.nb_antennas_tx];
           for (int i = 0; i < UE[u]->frame_parms.nb_antennas_tx; i++)
             tx[i] = UE[u]->common_vars.txData[i] + slot_start;
+          nr_ue_ulsch_encode_final(UE[u], frame, slot, &phy_data[u], &encoding, NULL, NULL);
           phy_procedures_nrUE_TX(UE[u], &UE_proc[u], &phy_data[u], tx);
 
           if (n_trials == 1) {
@@ -1436,6 +1439,7 @@ int main(int argc, char *argv[])
   }
   free_and_zero(rxdata);
 
+  nr_ue_sch_encoding_free(&encoding);
   for (int u = 0; u < NUM_UE; u++) {
     term_nr_ue_transport(UE[u]);
     free_nr_ue_phy_cpu_stats(&UE[u]->phy_cpu_stats);

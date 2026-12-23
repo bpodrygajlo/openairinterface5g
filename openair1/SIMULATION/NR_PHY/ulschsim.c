@@ -394,6 +394,7 @@ int main(int argc, char **argv)
   nfapi_nr_pusch_pdu_t *rel15_ul = &harq_process_gNB->ulsch_pdu;
 
   nr_phy_data_tx_t phy_data = {0};
+  nr_ue_sch_encoding_t encoding = {0};
   NR_UE_ULSCH_t *ulsch_ue = &phy_data.ulsch;
 
   // PUSCH 0 from -m and -r; with -A a second one, used in every other trial. Each is encoded once, in its own UE HARQ
@@ -490,10 +491,9 @@ int main(int argc, char **argv)
     unsigned int G = available_bits;
 
     if (input_fd == NULL) {
-      uint8_t ULSCH_ids[] = {0};
       const nfapi_nr_ue_pusch_pdu_t *pdu = &ulsch_ue->pusch_pdu;
       nr_ulsch_pre_encoding(harq_process_ul_ue, pdu->pusch_data.tb_size, pdu->nrOfLayers, pdu->ldpcBaseGraph);
-      nr_ulsch_encoding(UE, ulsch_ue, 0, 0, &G, 1, ULSCH_ids);
+      nr_ulsch_encoding(UE, &encoding, pdu, 0, 0, G, NULL, NULL);
     }
     pusch[p].G = available_bits;
     pusch[p].TBS = TBS;
@@ -638,6 +638,7 @@ int main(int argc, char **argv)
 
   free_config_request(&gNB->gNB_config);
 
+  nr_ue_sch_encoding_free(&encoding);
   term_nr_ue_signal(UE);
   free(UE);
 

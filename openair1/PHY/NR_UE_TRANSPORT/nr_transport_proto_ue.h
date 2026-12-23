@@ -70,60 +70,81 @@ int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
                           uint8_t nrOfLayers,
                           uint8_t ldpcBaseGraph);
 
-/** \brief This is the alternative top-level entry point for ULSCH encoding in UE.
-    It handles all the HARQ processes in only one call. The routine first
-    computes the segmentation information, followed by LDPC encoding algorithm of the
-    Transport Block.
-    @param[in] phy_vars_ue pointer to ue variables
-    @param[in] ulsch Pointer to ULSCH descriptor
-    @param[in] frame frame index
-    @param[in] slot slot index
-    @param[in] G array of Gs
-    @param[in] nb_ulsch number of uplink shared channels
-    @param[in] ULSCH_ids array of uplink shared channel ids
-    @returns 0 on success, -1 on unsuccessful decoding
-*/
-int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
-                      NR_UE_ULSCH_t *ulsch,
-                      const uint32_t frame,
-                      const uint8_t slot,
-                      unsigned int *G,
-                      int nb_ulsch,
-                      uint8_t *ULSCH_ids);
-
-/** \brief Top-level entry point for SLSCH encoding in UE: LDPC encoding of the single
-    transport block carried by the PSSCH of this slot.
+/** \brief LDPC encoding of the PUSCH in the HARQ buffer f, after nr_ulsch_pre_encoding()
     @param[in] ue pointer to ue variables
-    @param[in] pscch_pssch_pdu Pointer to PSCCH/PSSCH descriptor
-    @param[in] harq_pid Index of the sidelink HARQ process carrying the transport block
+    @param enc in use until done is called
+    @param[in] pusch_pdu Pointer to PUSCH descriptor
     @param[in] frame frame index
     @param[in] slot slot index
-    @param[in] G number of coded bits available on the PSSCH
+    @param[in] G number of coded bits available on the PUSCH
+    @param done called at the end, possibly before returning, only if 0 is returned. NULL: wait for the end
+    @param done_arg argument of done
     @returns 0 on success, -1 on unsuccessful encoding
 */
+int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
+                      nr_ue_sch_encoding_t *enc,
+                      const nfapi_nr_ue_pusch_pdu_t *pusch_pdu,
+                      int frame,
+                      int slot,
+                      unsigned int G,
+                      void (*done)(void *done_arg),
+                      void *done_arg);
+
+/// As nr_ulsch_encoding(), for the single transport block carried by the PSSCH of this slot
 int nr_slsch_encoding(PHY_VARS_NR_UE *ue,
-                      const sl_nr_tx_config_pscch_pssch_pdu_t *pscch_pssch_pdu,
-                      uint8_t harq_pid,
-                      const uint32_t frame,
-                      const uint8_t slot,
-                      unsigned int G);
+                      nr_ue_sch_encoding_t *enc,
+                      const sl_nr_tx_config_pscch_pssch_pdu_t *pdu,
+                      int frame,
+                      int slot,
+                      unsigned int G,
+                      void (*done)(void *done_arg),
+                      void *done_arg);
+
+void nr_ue_sch_encoding_free(nr_ue_sch_encoding_t *enc);
 
 /// Starts decoding the SLSCH in dec; true: dec->done(dec) is called once decoded, possibly before returning
 bool nr_slsch_decoding_start(nr_ue_slsch_decoding_t *dec, int16_t *slsch_llr, nfapi_nr_pusch_pdu_t *pssch_pdu, uint32_t G);
 
 /** \brief PUSCH data step: rate matching and LDPC encoding of the PUSCH, for the UCI multiplexed on it at the time.
-    Run ahead of nr_ue_ulsch_procedures(), which encodes again if the UCI multiplexed since changes the rate matching.
+    Run ahead of nr_ue_ulsch_encode_final().
     @param[in] UE pointer to ue variables
     @param[in] frame frame index
     @param[in] slot slot index
     @param[in,out] phy_data PHY layer informations, the encoding result in ulsch_encoded
+    @param encoding in use until done is called
+    @param done always called once, possibly before returning. NULL: wait for the end
+    @param done_arg argument of done
 */
-void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE, const uint32_t frame, const uint8_t slot, nr_phy_data_tx_t *phy_data);
+void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE,
+                        int frame,
+                        int slot,
+                        nr_phy_data_tx_t *phy_data,
+                        nr_ue_sch_encoding_t *encoding,
+                        void (*done)(void *done_arg),
+                        void *done_arg);
+
+/// Before nr_ue_ulsch_procedures(): encodes the PUSCH, if any, unless it is encoded already and the UCI multiplexed since
+/// does not change the rate matching. Same parameters.
+void nr_ue_ulsch_encode_final(PHY_VARS_NR_UE *UE,
+                              int frame,
+                              int slot,
+                              nr_phy_data_tx_t *phy_data,
+                              nr_ue_sch_encoding_t *encoding,
+                              void (*done)(void *done_arg),
+                              void *done_arg);
+
+/// Before nr_ue_slsch_procedures(): encodes the SLSCH. Same parameters.
+void nr_ue_slsch_encode(PHY_VARS_NR_UE *UE,
+                        int frame,
+                        int slot,
+                        nr_phy_data_tx_t *phy_data,
+                        nr_ue_sch_encoding_t *encoding,
+                        void (*done)(void *done_arg),
+                        void *done_arg);
 
 /** \brief Alternative entry point to UE uplink shared channels procedures.
     It handles all the HARQ processes in only one call.
     Performs the following functionalities:
-    - encoding
     - scrambling
     - modulation
     - transform precoding
@@ -304,10 +325,16 @@ void nr_prach_transmit(PHY_VARS_NR_UE *ue, const nr_ue_prach_waveform_t *wf, int
 /// Record a PRACH PDU for a later slot and prepare its preamble on the thread pool. A pending PRACH is replaced: its slot
 /// did not come (an NTN timing jump skipped it). With send_ahead, the RX thread may send it ahead instead of its TX slots.
 void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_prach_pdu *pdu);
-/// Take the preparation job of the requested PRACH: false if another took it. Then wait for it.
-bool nr_ue_prach_take(NR_UE_PRACH *prach);
-/// Wait for a pending preparation and forget the requested PRACH.
+/// Take the requested PRACH: NULL if another took it. Its user then calls nr_ue_prach_use().
+nr_ue_prach_tx_t *nr_ue_prach_take(NR_UE_PRACH *prach);
+/// use is called once the preamble is prepared, possibly before returning. It ends with nr_ue_prach_free_tx(), from any
+/// thread.
+void nr_ue_prach_use(nr_ue_prach_tx_t *tx, void (*use)(nr_ue_prach_tx_t *tx, void *arg), void *arg);
+void nr_ue_prach_free_tx(nr_ue_prach_tx_t *tx);
+void nr_ue_prach_init(NR_UE_PRACH *prach);
+/// Forget the requested PRACH, and wait for the end of its preparation and use. Not from a thread pool task.
 void nr_ue_prach_reset(NR_UE_PRACH *prach);
+void nr_ue_prach_free(NR_UE_PRACH *prach);
 bool nr_pbch_detection(const UE_nr_rxtx_proc_t *proc,
                        const NR_DL_FRAME_PARMS *frame_parms,
                        int Nid_cell,

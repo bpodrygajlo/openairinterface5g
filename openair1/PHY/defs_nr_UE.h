@@ -18,7 +18,9 @@
 #include "defs_nr_common.h"
 #include "PHY/defs_nr_sl_UE.h"
 #include "openair1/PHY/nr_phy_common/inc/nr_ue_phy_meas.h"
-#include "common/utils/threadPool/task_ans.h"
+#include "common/utils/threadPool/task_step.h"
+#include "common/utils/scratch_buf.h"
+#include "openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include <malloc.h>
 #include "fapi_nr_ue_interface.h"
 #include "common/utils/barrier/barrier.h"
@@ -227,15 +229,26 @@ typedef struct {
   int32_t energy;
 } nr_ue_prach_waveform_t;
 
+/// Requested preamble. Prepared in the thread pool, then given to its user, which frees it.
+typedef struct nr_ue_prach_tx_s {
+  struct PHY_VARS_NR_UE_s *ue;
+  fapi_nr_ul_config_prach_pdu pdu;
+  int frame; ///< frame of the first PRACH slot
+  nr_ue_prach_waveform_t wf;
+  task_step_t ready; ///< the preparation, and nr_ue_prach_use()
+  void (*use)(struct nr_ue_prach_tx_s *tx, void *arg);
+  void *arg;
+} nr_ue_prach_tx_t;
+
 typedef struct {
   /// Frame in which each TX slot carries the requested preamble, -1 if none. Written when the PDU arrives, before the
-  /// slot's TX processing; each slot's TX worker clears its own entry.
+  /// slot's TX processing; each slot's TX task clears its own entry.
   int16_t tx_frame[NR_MAX_SLOTS_PER_FRAME];
   fapi_nr_ul_config_prach_pdu prach_pdu;
   int frame; ///< frame of the first PRACH slot
-  /// true from the PDU arrival until the preparation job is joined (atomic exchange: by the first PRACH slot, the job
-  /// sending it ahead, or the next PDU)
-  bool job_pending;
+  /// Requested, until its user takes it (atomic exchange: the first PRACH slot, the RX thread sending it ahead, or the
+  /// next PDU that replaces it)
+  nr_ue_prach_tx_t *requested;
   /// PDU with send_ahead arrived: the RX thread may send the preamble ahead (atomic, release by the PDU arrival)
   bool ahead_wanted;
   /// Sent ahead: a job writes the preamble to the radio with the TX slots up to it, which do not write in
@@ -246,10 +259,10 @@ typedef struct {
     openair0_timestamp_t start, end;
   } ahead_range[2];
   unsigned int ahead_count; ///< PRACHs sent ahead, RX thread only
-  bool ahead_pushed; ///< the job sending ahead is to join (done)
-  task_ans_t ready; ///< completed by the preparation job
-  task_ans_t done; ///< completed by the job sending ahead
-  nr_ue_prach_waveform_t wf;
+  pthread_mutex_t mutex;
+  pthread_cond_t idle;
+  int num_tx; ///< preambles allocated
+  nr_ue_prach_tx_t *spare; ///< its buffers are used again
 } NR_UE_PRACH;
 
 typedef struct {
@@ -580,12 +593,15 @@ typedef struct PHY_VARS_NR_UE_s {
   uint8_t *phy_sim_dlsch_b;
   uint8_t *phy_sim_test_buf;
 
-  // TX control job of a slot: joined by the DL decoding of the PDSCHs acknowledged in the slot and by its PUSCH data job
+  // TX control part of a slot: joined by the DL decoding of the PDSCHs acknowledged in the slot and by its PUSCH data part
   dynamic_barrier_t process_slot_tx_barriers[NUM_PROCESS_SLOT_TX_BARRIERS];
-  // TX PUSCH data job of a slot: joined by the control job of the previous slot, once its MAC scheduling is done
+  // TX PUSCH data part of a slot: joined by the control part of the previous slot, once its MAC scheduling is done
   dynamic_barrier_t process_slot_tx_data_barriers[NUM_PROCESS_SLOT_TX_BARRIERS];
-  // Accessed atomically; counts every TX job return, including cancelled work.
-  uint64_t tx_jobs_completed;
+  // TX slots: tx_mutex protects the three below
+  pthread_mutex_t tx_mutex;
+  pthread_cond_t tx_idle;
+  struct nr_ue_tx_slot_s *free_tx_slots;
+  int num_running_tx; ///< parts of TX slots in progress. 0: no TX slot runs until another thread joins its barrier
 
   // Gain change required for automation RX gain change
   int adjust_rxgain;
@@ -708,6 +724,19 @@ typedef struct {
   sss_detection_result_t sss_res;
 } nr_ssb_search_params_t;
 
+/// LDPC encoding of an ULSCH or a SLSCH in progress. Zero initialized, freed with nr_ue_sch_encoding_free(). The buffers
+/// are kept from one use to the next.
+typedef struct {
+  struct PHY_VARS_NR_UE_s *ue;
+  nrLDPC_slot_encoding_parameters_t slot;
+  nrLDPC_TB_encoding_parameters_t TB;
+  scratch_buf_t segments;
+  scratch_buf_t ldpc;
+  time_single_t meas;
+  void (*done)(void *done_arg);
+  void *done_arg;
+} nr_ue_sch_encoding_t;
+
 /* PUSCH encoded by the PUSCH data step, ahead of the UCI multiplexing */
 typedef struct {
   bool valid;
@@ -719,6 +748,8 @@ typedef struct {
 typedef struct nr_phy_data_tx_s {
   NR_UE_ULSCH_t ulsch;
   nr_ue_ulsch_encoded_t ulsch_encoded;
+  bool slsch_encoded;
+  nr_ue_prach_tx_t *prach; ///< prepared preamble, in the first PRACH slot
   NR_UE_PUCCH pucch_vars;
   NR_UE_SRS srs_vars;
 
@@ -766,19 +797,24 @@ typedef struct nr_rxtx_thread_data_s {
   job_t dl_job;
   UE_nr_rxtx_proc_t proc;
   PHY_VARS_NR_UE *UE;
-  int writeBlockSize;
   nr_phy_data_t phy_data;
-  dynamic_barrier_t* next_barrier;
-  uint64_t absolute_deadline_us;
-  Actor_t *ul_actors;
-  struct nr_ue_tx_slot_s *tx; // TX: shared by the PUSCH data job and the control job of the slot
 } nr_rxtx_thread_data_t;
 
-/* TX of a slot in two jobs: the PUSCH data job schedules and encodes the PUSCH without waiting for the DL decoding of the
-   PDSCHs acknowledged in the slot, the control job waits for it, schedules the UCI and transmits */
+/* TX of a slot, in tasks. The PUSCH data part schedules and encodes the PUSCH without waiting for the DL decoding of the
+   PDSCHs acknowledged in the slot. The control part waits for it, schedules the UCI and transmits. */
 typedef struct nr_ue_tx_slot_s {
+  struct nr_ue_tx_slot_s *next; // free slots
+  PHY_VARS_NR_UE *UE;
+  UE_nr_rxtx_proc_t proc;
+  int writeBlockSize;
+  uint64_t absolute_deadline_us;
+  dynamic_barrier_t *control_barrier; // starts the control part of this slot
+  dynamic_barrier_t *next_barrier; // starts the next slot
   nr_phy_data_tx_t phy_data;
-  nr_uplink_indication_t ul_indication; // MAC UL scheduling state, from the PUSCH data job to the control job
+  nr_uplink_indication_t ul_indication; // MAC UL scheduling state, from the PUSCH data part to the control part
+  nr_ue_sch_encoding_t encoding;
+  bool sidelink;
+  void (*done)(struct nr_ue_tx_slot_s *tx); // optional: the slot is transmitted
 } nr_ue_tx_slot_t;
 
 typedef struct LDPCDecode_ue_s {

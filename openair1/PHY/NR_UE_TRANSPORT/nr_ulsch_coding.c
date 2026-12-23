@@ -65,87 +65,115 @@ int nr_ulsch_pre_encoding(NR_UL_UE_HARQ_t *harq_process,
   return 0;
 }
 
-int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
-                      NR_UE_ULSCH_t *ulsch,
-                      const uint32_t frame,
-                      const uint8_t slot,
-                      unsigned int *G,
-                      int nb_ulsch,
-                      uint8_t *ULSCH_ids)
+static void nr_ue_sch_encoded(void *arg)
 {
-  start_meas_nr_ue_phy(ue, ULSCH_ENCODING_STATS);
+  nr_ue_sch_encoding_t *enc = arg;
+  time_stats_t *stats = enc->ue->phy_cpu_stats.cpu_time_stats;
+  for (int r = 0; r < enc->TB.C; r++)
+    merge_single_meas(&stats[ULSCH_LDPC_ENCODING_STATS], &enc->TB.segments[r].ts_ldpc_encode);
+  stop_single_meas(&enc->meas);
+  merge_single_meas(&stats[ULSCH_ENCODING_STATS], &enc->meas);
+  if (enc->done)
+    enc->done(enc->done_arg);
+}
 
-  nrLDPC_TB_encoding_parameters_t TBs[nb_ulsch];
-  memset(TBs, 0, sizeof(TBs));
-  nrLDPC_slot_encoding_parameters_t slot_parameters = {.frame = frame,
-                                                       .slot = slot,
-                                                       .nb_TBs = nb_ulsch,
-                                                       .threadPool = &get_nrUE_params()->Tpool,
-                                                       .TBs = TBs};
-
-  int max_num_segments = 0;
-  for (uint_fast8_t pusch_id = 0; pusch_id < nb_ulsch; pusch_id++) {
-    const uint8_t ULSCH_id = ULSCH_ids[pusch_id];
-    const uint8_t harq_pid = ulsch[ULSCH_id].pusch_pdu.pusch_data.harq_process_id;
-    NR_UL_UE_HARQ_t *harq_process = &ue->ul_harq_processes[harq_pid];
-    max_num_segments = max(max_num_segments, harq_process->C);
+/// enc->TB has the parameters that do not come from the segmentation
+static int nr_ue_sch_encoding_start(nr_ue_sch_encoding_t *enc,
+                                    PHY_VARS_NR_UE *ue,
+                                    int frame,
+                                    int slot,
+                                    const NR_UL_UE_HARQ_t *harq,
+                                    void (*done)(void *done_arg),
+                                    void *done_arg)
+{
+  reset_single_meas(&enc->meas);
+  start_single_meas(&enc->meas);
+  enc->ue = ue;
+  enc->done = done;
+  enc->done_arg = done_arg;
+  nrLDPC_TB_encoding_parameters_t *TB = &enc->TB;
+  TB->C = harq->C;
+  TB->K = harq->K;
+  TB->Z = harq->Z;
+  TB->F = harq->F;
+  TB->BG = harq->BG;
+  TB->Kb = harq->Kb;
+  TB->output = harq->f;
+  memset(TB->output, 0, nr_max_coded_bits(TB->nb_rb, NR_SYMBOLS_PER_SLOT, TB->nb_layers) / 8 + 8);
+  const size_t size = TB->C * sizeof(*TB->segments);
+  TB->segments = scratch_buf_get(&enc->segments, size);
+  memset(TB->segments, 0, size);
+  for (int r = 0; r < TB->C; r++) {
+    const int E = nr_get_E(TB->G, TB->C, TB->Qm, TB->nb_layers, r);
+    if (E < 0)
+      return -1;
+    TB->segments[r].c = harq->c[r];
+    TB->segments[r].E = E;
+    reset_single_meas(&TB->segments[r].ts_ldpc_encode);
   }
-
-  nrLDPC_segment_encoding_parameters_t segments[nb_ulsch][max_num_segments];
-  memset(segments, 0, sizeof(segments));
-
-  for (uint8_t pusch_id = 0; pusch_id < nb_ulsch; pusch_id++) {
-    uint8_t ULSCH_id = ULSCH_ids[pusch_id];
-    uint8_t harq_pid = ulsch[ULSCH_id].pusch_pdu.pusch_data.harq_process_id;
-
-    nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[pusch_id];
-    NR_UL_UE_HARQ_t *harq_process = &ue->ul_harq_processes[harq_pid];
-    const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &ulsch[ULSCH_id].pusch_pdu;
-    const uint16_t nb_rb = pusch_pdu->rb_size;
-    TB_parameters->harq_unique_pid = 2 * harq_pid + ULSCH_id;
-    TB_parameters->C = harq_process->C;
-    TB_parameters->K = harq_process->K;
-    TB_parameters->Z = harq_process->Z;
-    TB_parameters->F = harq_process->F;
-    TB_parameters->BG = harq_process->BG;
-    TB_parameters->Kb = harq_process->Kb;
-    TB_parameters->nb_rb = nb_rb;
-    TB_parameters->Qm = pusch_pdu->qam_mod_order;
-    TB_parameters->mcs = pusch_pdu->mcs_index;
-    TB_parameters->nb_layers = pusch_pdu->nrOfLayers;
-    TB_parameters->rv_index = pusch_pdu->pusch_data.rv_index;
-    TB_parameters->G = G[pusch_id];
-    TB_parameters->tbslbrm = pusch_pdu->tbslbrm;
-    TB_parameters->A = pusch_pdu->pusch_data.tb_size / 8;
-    TB_parameters->segments = segments[pusch_id];
-
-    int f_size = nr_max_coded_bits(nb_rb, NR_SYMBOLS_PER_SLOT, pusch_pdu->nrOfLayers) / 8 + 8;
-    memset(harq_process->f, 0, f_size);
-    TB_parameters->output = harq_process->f;
-
-    for (int r = 0; r < TB_parameters->C; r++) {
-      nrLDPC_segment_encoding_parameters_t *segment_parameters = &TB_parameters->segments[r];
-      int E = nr_get_E(TB_parameters->G, TB_parameters->C, TB_parameters->Qm, TB_parameters->nb_layers, r);
-      if (E < 0)
-         return -1;
-      segment_parameters->c = harq_process->c[r];
-      segment_parameters->E = E;
-      reset_single_meas(&segment_parameters->ts_ldpc_encode);
-
-    } // TB_parameters->C
-  } // pusch_id
-
-  ///////////////////////// | LDCP coding | ////////////////////////////////////
-  ue->nrLDPC_coding_interface.nrLDPC_coding_encoder(&slot_parameters);
-
-  for (uint8_t pusch_id = 0; pusch_id < nb_ulsch; pusch_id++) {
-    nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[pusch_id];
-    for (int r = 0; r < TB_parameters->C; r++) {
-      nrLDPC_segment_encoding_parameters_t *segment_parameters = &TB_parameters->segments[r];
-      merge_single_meas(&ue->phy_cpu_stats.cpu_time_stats[ULSCH_LDPC_ENCODING_STATS], &segment_parameters->ts_ldpc_encode);
-    }
-  }
-
-  stop_meas_nr_ue_phy(ue, ULSCH_ENCODING_STATS);
+  enc->slot = (nrLDPC_slot_encoding_parameters_t){.frame = frame,
+                                                  .slot = slot,
+                                                  .nb_TBs = 1,
+                                                  .threadPool = &get_nrUE_params()->Tpool,
+                                                  .TBs = TB,
+                                                  .done = done ? nr_ue_sch_encoded : NULL,
+                                                  .done_arg = enc,
+                                                  .scratch = &enc->ldpc};
+  if (ue->nrLDPC_coding_interface.nrLDPC_coding_encoder(&enc->slot) != 0)
+    return -1;
+  if (!done)
+    nr_ue_sch_encoded(enc);
   return 0;
+}
+
+int nr_ulsch_encoding(PHY_VARS_NR_UE *ue,
+                      nr_ue_sch_encoding_t *enc,
+                      const nfapi_nr_ue_pusch_pdu_t *pusch_pdu,
+                      int frame,
+                      int slot,
+                      unsigned int G,
+                      void (*done)(void *done_arg),
+                      void *done_arg)
+{
+  const int harq_pid = pusch_pdu->pusch_data.harq_process_id;
+  enc->TB = (nrLDPC_TB_encoding_parameters_t){.harq_unique_pid = 2 * harq_pid,
+                                              .nb_rb = pusch_pdu->rb_size,
+                                              .Qm = pusch_pdu->qam_mod_order,
+                                              .mcs = pusch_pdu->mcs_index,
+                                              .nb_layers = pusch_pdu->nrOfLayers,
+                                              .rv_index = pusch_pdu->pusch_data.rv_index,
+                                              .G = G,
+                                              .tbslbrm = pusch_pdu->tbslbrm,
+                                              .A = pusch_pdu->pusch_data.tb_size / 8};
+  return nr_ue_sch_encoding_start(enc, ue, frame, slot, &ue->ul_harq_processes[harq_pid], done, done_arg);
+}
+
+int nr_slsch_encoding(PHY_VARS_NR_UE *ue,
+                      nr_ue_sch_encoding_t *enc,
+                      const sl_nr_tx_config_pscch_pssch_pdu_t *pdu,
+                      int frame,
+                      int slot,
+                      unsigned int G,
+                      void (*done)(void *done_arg),
+                      void *done_arg)
+{
+  const NR_UL_UE_HARQ_t *harq = &ue->sl_harq_processes[pdu->harq_pid];
+  DevAssert(harq->C > 0);
+  enc->TB = (nrLDPC_TB_encoding_parameters_t){// the LDPC backends key per-HARQ state on this id, shared with the UL processes
+                                              .harq_unique_pid = 2 * pdu->harq_pid,
+                                              .nb_rb = pdu->l_subch * pdu->subchannel_size,
+                                              .Qm = pdu->mod_order,
+                                              .mcs = pdu->mcs,
+                                              .nb_layers = pdu->num_layers,
+                                              .rv_index = pdu->rv_index,
+                                              .G = G,
+                                              .tbslbrm = 0, // TS 38.212 section 8.2: I_LBRM = 0 for SL-SCH.
+                                              .A = pdu->tb_size};
+  return nr_ue_sch_encoding_start(enc, ue, frame, slot, harq, done, done_arg);
+}
+
+void nr_ue_sch_encoding_free(nr_ue_sch_encoding_t *enc)
+{
+  scratch_buf_free(&enc->segments);
+  scratch_buf_free(&enc->ldpc);
 }

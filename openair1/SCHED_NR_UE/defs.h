@@ -61,7 +61,7 @@
 /*! \brief Scheduling for UE TX procedures in normal subframes.
   @param ue Pointer to UE variables on which to act
   @param proc Pointer to RXn-TXnp4 proc information
-@param phy_data
+  @param phy_data after nr_ue_ulsch_encode_final(), and with the prepared PRACH if it starts in this slot
 */
 /// @return false if nothing is transmitted in the slot: txp is then left unwritten
 bool phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_tx_t *phy_data, c16_t **txp);
@@ -146,6 +146,7 @@ void pssch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 /// In place of pssch_processing() for a slot that is not processed
 void pssch_drop(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data);
 int nr_sl_psfch_feedback_abs_slot(const nr_phy_data_t *phy_data, const UE_nr_rxtx_proc_t *proc, int slots_per_frame);
+/// After nr_ue_slsch_encode() if there is a PSSCH
 void phy_procedures_nrUE_SL_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_tx_t *phy_data, c16_t **txp);
 void nr_fill_sl_rx_indication(sl_nr_rx_indication_t *rx_ind,
                               uint8_t pdu_type,

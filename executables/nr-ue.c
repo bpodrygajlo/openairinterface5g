@@ -88,19 +88,6 @@
  *
  */
 
-void start_process_slot_tx(void* arg) {
-  notifiedFIFO_elt_t *newTx = arg;
-  nr_rxtx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
-  int num_ul_actors = get_nrUE_params()->num_ul_actors;
-  if (num_ul_actors > 0) {
-    pushNotifiedFIFO(&curMsgTx->ul_actors[curMsgTx->proc.nr_slot_tx % num_ul_actors].fifo, newTx);
-  } else {
-    // inline: the actor thread is not there to free the message
-    newTx->processingFunc(curMsgTx);
-    delNotifiedFIFO_elt(newTx);
-  }
-}
-
 static size_t dump_L1_UE_meas_stats(PHY_VARS_NR_UE *ue, char *output, size_t max_len)
 {
   const char *begin = output;
@@ -465,17 +452,13 @@ static void ue_write_slot(PHY_VARS_NR_UE *UE,
   ue_tx_write(UE, writeTimestamp, txp, writeBlockSize, fp->nb_antennas_tx, flags, prach_ahead);
 }
 
-static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
-{
-  ue_write_slot(rxtxD->UE, &rxtxD->proc, rxtxD->writeBlockSize, rxtxD->absolute_deadline_us, txp, false);
-}
-
 typedef struct {
   PHY_VARS_NR_UE *UE;
   UE_nr_rxtx_proc_t proc; ///< TX slot scheduled when the PRACH was sent ahead
   openair0_timestamp_t start; ///< end of its write
   int lead; ///< slots from it to the first PRACH slot
   int prach_slots;
+  nr_ue_prach_tx_t *tx;
 } prach_ahead_t;
 
 /* Write the preamble to the radio with the TX slots from the one after a->proc to the last PRACH slot, as their TX slots
@@ -484,20 +467,17 @@ static void prach_ahead_job(void *arg)
 {
   prach_ahead_t *a = arg;
   PHY_VARS_NR_UE *UE = a->UE;
-  NR_UE_PRACH *prach = UE->prach_vars[0];
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
-  const fapi_nr_ul_config_prach_pdu *pdu = &prach->prach_pdu;
+  nr_ue_prach_tx_t *tx = a->tx;
+  const fapi_nr_ul_config_prach_pdu *pdu = &tx->pdu;
   const int slot0 = a->proc.nr_slot_tx;
   const int nb_tx = fp->nb_antennas_tx;
 
-  // the PRACH slots do not take it anymore, a reset or the next PDU first wait for this job
-  const bool taken = nr_ue_prach_take(prach);
-  DevAssert(taken);
   const int prach_len = get_samples_slot_duration(fp, pdu->prach_slot, a->prach_slots);
   c16_t *buf[nb_tx];
   for (int ant = 0; ant < nb_tx; ant++)
     buf[ant] = malloc16_clear(prach_len * sizeof(c16_t));
-  nr_prach_transmit(UE, &prach->wf, prach->frame, pdu->prach_slot, buf);
+  nr_prach_transmit(UE, &tx->wf, tx->frame, pdu->prach_slot, buf);
   UE->tx_power_dBm[pdu->prach_slot] = pdu->prach_tx_power;
 
   // the slots follow the write of a->proc, as their TX slots would
@@ -523,12 +503,18 @@ static void prach_ahead_job(void *arg)
   LOG_D(PHY,
         "[UE %d][RAPROC] PRACH Msg1 of %d.%d sent ahead (preamble %d, digital power %d dB)\n",
         UE->Mod_id,
-        prach->frame,
+        tx->frame,
         pdu->prach_slot,
         pdu->ra_PreambleIndex,
-        dB_fixed(prach->wf.energy));
-  completed_task_ans(&prach->done);
+        dB_fixed(tx->wf.energy));
+  nr_ue_prach_free_tx(tx);
   free(a);
+}
+
+/* The RX thread does not send it itself */
+static void push_prach_ahead_job(nr_ue_prach_tx_t *tx, void *arg)
+{
+  pushTpool_prio(&get_nrUE_params()->Tpool, (task_t){.func = prach_ahead_job, .args = arg}, TPOOL_PRIO_HIGH);
 }
 
 /* RX thread, before scheduling the TX slot proc of writeBlockSize samples: send the requested PRACH ahead, in place of its
@@ -555,6 +541,9 @@ static void prach_send_ahead(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, 
   // the reorder ring (a frame) forces out what is half a ring behind its last sample: the TX slots before, still to write
   if (end - (proc->timestamp_tx - get_samples_slot_duration(fp, 0, duration_rx_to_tx)) > fp->samples_per_frame / 2)
     return;
+  nr_ue_prach_tx_t *tx = nr_ue_prach_take(prach);
+  if (!tx)
+    return;
   // the TX slots of the PRACH are scheduled after this: they do not send it
   for (int s = 0; s < prach_slots; s++)
     prach->tx_frame[(pdu->prach_slot + s) % nb_slot] = -1;
@@ -562,22 +551,64 @@ static void prach_send_ahead(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, 
   prach->ahead_range[range].start = start;
   prach->ahead_range[range].end = end;
   __atomic_store_n(&prach->ahead, range + 1, __ATOMIC_RELEASE);
-  init_task_ans(&prach->done, 1);
-  prach->ahead_pushed = true;
   prach_ahead_t *a = malloc_or_fail(sizeof(*a));
-  *a = (prach_ahead_t){.UE = UE, .proc = *proc, .start = start, .lead = lead, .prach_slots = prach_slots};
-  pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = prach_ahead_job, .args = a});
+  *a = (prach_ahead_t){.UE = UE, .proc = *proc, .start = start, .lead = lead, .prach_slots = prach_slots, .tx = tx};
+  nr_ue_prach_use(tx, push_prach_ahead_job, a);
 }
 
-/* PUSCH data job of a TX slot: starts once the previous slot is scheduled, possibly before the DL decoding the UCI of the slot
-   depends on. Schedules the PUSCH and encodes it, then lets the control job of the slot start */
-void processSlotTX_pusch(void *arg)
+static nr_ue_tx_slot_t *new_tx_slot(PHY_VARS_NR_UE *UE)
+{
+  mutexlock(UE->tx_mutex);
+  nr_ue_tx_slot_t *tx = UE->free_tx_slots;
+  if (tx)
+    UE->free_tx_slots = tx->next;
+  mutexunlock(UE->tx_mutex);
+  return tx ? tx : calloc_or_fail(1, sizeof(*tx));
+}
+
+static void free_tx_slot(nr_ue_tx_slot_t *tx)
+{
+  PHY_VARS_NR_UE *UE = tx->UE;
+  mutexlock(UE->tx_mutex);
+  tx->next = UE->free_tx_slots;
+  UE->free_tx_slots = tx;
+  mutexunlock(UE->tx_mutex);
+}
+
+/* A part of a TX slot starts, before the end of the one that starts it */
+static void push_tx_part(nr_ue_tx_slot_t *tx, void (*part)(void *tx))
+{
+  PHY_VARS_NR_UE *UE = tx->UE;
+  mutexlock(UE->tx_mutex);
+  UE->num_running_tx++;
+  mutexunlock(UE->tx_mutex);
+  pushTpool_prio(&get_nrUE_params()->Tpool, (task_t){.func = part, .args = tx}, TPOOL_PRIO_HIGH);
+}
+
+static void tx_part_done(PHY_VARS_NR_UE *UE)
+{
+  mutexlock(UE->tx_mutex);
+  if (--UE->num_running_tx == 0)
+    condbroadcast(UE->tx_idle);
+  mutexunlock(UE->tx_mutex);
+}
+
+static void tx_pusch_encoded(void *arg)
+{
+  nr_ue_tx_slot_t *tx = arg;
+  PHY_VARS_NR_UE *UE = tx->UE;
+  dynamic_barrier_join(tx->control_barrier); // tx belongs to the control part
+  tx_part_done(UE);
+}
+
+/* PUSCH data part of a TX slot: starts once the previous slot is scheduled, possibly before the DL decoding the UCI of the
+   slot depends on. Schedules the PUSCH and encodes it, then lets the control part of the slot start */
+static void tx_pusch_part(void *arg)
 {
   TracyCZone(ctx, true);
-  nr_rxtx_thread_data_t *rxtxD = arg;
-  const UE_nr_rxtx_proc_t *proc = &rxtxD->proc;
-  PHY_VARS_NR_UE *UE = rxtxD->UE;
-  nr_ue_tx_slot_t *tx = rxtxD->tx;
+  nr_ue_tx_slot_t *tx = arg;
+  const UE_nr_rxtx_proc_t *proc = &tx->proc;
+  PHY_VARS_NR_UE *UE = tx->UE;
 
   if (UE->if_inst)
     UE->if_inst->slot_indication(UE->Mod_id, true);
@@ -587,183 +618,241 @@ void processSlotTX_pusch(void *arg)
                                                .slot = proc->nr_slot_tx,
                                                .phy_data = &tx->phy_data};
   const bool ul_slot = SLOT_HAS_UL(proc->tx_slot_type);
+  bool encode = false;
   if (ul_slot && UE->sl_mode != SL_MODE2_SUPPORTED && UE->if_inst != NULL && UE->if_inst->ul_indication_pusch != NULL) {
     start_meas(&UE->ue_ul_indication_stats);
     UE->if_inst->ul_indication_pusch(&tx->ul_indication);
     stop_meas(&UE->ue_ul_indication_stats);
-    if (tx->ul_indication.step == NR_UE_UL_SCHED_PUSCH_DONE)
-      nr_ue_ulsch_encode(UE, proc->frame_tx, proc->nr_slot_tx, &tx->phy_data);
+    encode = tx->ul_indication.step == NR_UE_UL_SCHED_PUSCH_DONE;
   }
-  dynamic_barrier_join(rxtxD->next_barrier);
+  if (encode)
+    nr_ue_ulsch_encode(UE, proc->frame_tx, proc->nr_slot_tx, &tx->phy_data, &tx->encoding, tx_pusch_encoded, tx);
+  else
+    tx_pusch_encoded(tx);
   TracyCZoneEnd(ctx);
 }
 
-/* Control job of a TX slot: schedules what remains of the slot (the UCI), then transmits */
-void processSlotTX(void *arg)
+/* Last step of a TX slot: what remains of the signal, from the encoded PUSCH, and the write to the radio */
+static void tx_transmit(void *arg)
 {
   TracyCZone(ctx, true);
-  nr_rxtx_thread_data_t *rxtxD = arg;
-  const UE_nr_rxtx_proc_t *proc = &rxtxD->proc;
-  PHY_VARS_NR_UE *UE = rxtxD->UE;
-  nr_phy_data_tx_t *phy_data = &rxtxD->tx->phy_data;
-  bool transmit = true; // false: no signal in this slot
-
-  LOG_D(PHY, "SlotTx %d.%d => slot type %d\n", proc->frame_tx, proc->nr_slot_tx, proc->tx_slot_type);
-
+  nr_ue_tx_slot_t *tx = arg;
+  const UE_nr_rxtx_proc_t *proc = &tx->proc;
+  PHY_VARS_NR_UE *UE = tx->UE;
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   c16_t *txp[fp->nb_antennas_tx];
-  for (int i = 0; i < fp->nb_antennas_tx; i++) {
+  for (int i = 0; i < fp->nb_antennas_tx; i++)
     txp[i] = UE->common_vars.txData[i] + get_samples_slot_timestamp(fp, proc->nr_slot_tx);
-  }
 
-  if (SLOT_HAS_UL(proc->tx_slot_type)) {
-    if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT) {
-      // trigger L2 to run ue_sidelink_scheduler thru IF module
-      if (UE->if_inst != NULL && UE->if_inst->sl_indication != NULL) {
-        start_meas(&UE->ue_ul_indication_stats);
-        nr_sidelink_indication_t sl_indication = {.module_id = UE->Mod_id,
-                                                  .hfn_tx = proc->hfn_tx,
-                                                  .frame_tx = proc->frame_tx,
-                                                  .slot_tx = proc->nr_slot_tx,
-                                                  .hfn_rx = proc->hfn_rx,
-                                                  .frame_rx = proc->frame_rx,
-                                                  .slot_rx = proc->nr_slot_rx,
-                                                  .slot_type = SIDELINK_SLOT_TYPE_TX,
-                                                  .phy_data = phy_data};
-
-        UE->if_inst->sl_indication(&sl_indication);
-        stop_meas(&UE->ue_ul_indication_stats);
-      }
-      dynamic_barrier_join(rxtxD->next_barrier);
-
-      if (phy_data->sl_tx_action)
-        AssertFatal((phy_data->sl_tx_action >= SL_NR_CONFIG_TYPE_TX_PSBCH && phy_data->sl_tx_action < SL_NR_CONFIG_TYPE_TX_MAXIMUM),
-                    "Incorrect SL TX Action Scheduled\n");
-
-      // Always run the SL TX chain: it generates a channel when one is scheduled,
-      // and in all cases its OFDM modulator rewrites this slot's txData (zeroing the
-      // symbols we don't use), so we never re-radiate the stale waveform left in the
-      // buffer by a previous frame. Mirrors the NR UL path.
-      phy_procedures_nrUE_SL_TX(UE, proc, phy_data, txp);
-
-    } else {
-      // trigger L2 to run ue_scheduler thru IF module
-      // [TODO] mapping right after NR initial sync
-      // what the PUSCH data job did not schedule
-      if (UE->if_inst != NULL && UE->if_inst->ul_indication != NULL) {
-        start_meas(&UE->ue_ul_indication_stats);
-        rxtxD->tx->ul_indication.empty_tx_slot = !UE->fd_ifdevice && rxtxD->writeBlockSize == 0;
-        UE->if_inst->ul_indication(&rxtxD->tx->ul_indication);
-        stop_meas(&UE->ue_ul_indication_stats);
-      }
-      // the first PRACH slot also fills the TX buffer of the next ones: they wait for it
-      const bool prach = UE->prach_vars[0]->tx_frame[proc->nr_slot_tx] == proc->frame_tx;
-      if (!prach)
-        dynamic_barrier_join(rxtxD->next_barrier);
-
-      transmit = phy_procedures_nrUE_TX(UE, proc, phy_data, txp);
-      if (prach)
-        dynamic_barrier_join(rxtxD->next_barrier);
-    }
-  } else {
-    // MAC prepares PRACH ahead of its slot, which can come after DL slots: tell it of every slot
-    if (UE->sl_mode != SL_MODE2_SUPPORTED && UE->if_inst != NULL && UE->if_inst->ul_indication != NULL) {
-      rxtxD->tx->ul_indication.empty_tx_slot = !UE->fd_ifdevice && rxtxD->writeBlockSize == 0;
-      UE->if_inst->ul_indication(&rxtxD->tx->ul_indication);
-    }
-    dynamic_barrier_join(rxtxD->next_barrier);
+  bool transmit; // false: no signal in this slot
+  if (!SLOT_HAS_UL(proc->tx_slot_type)) {
     transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
+  } else if (tx->sidelink) {
+    // Always run the SL TX chain: it generates a channel when one is scheduled, and in all cases its OFDM modulator
+    // rewrites this slot's txData (zeroing the symbols we don't use), so we never re-radiate the stale waveform left in the
+    // buffer by a previous frame. Mirrors the NR UL path.
+    phy_procedures_nrUE_SL_TX(UE, proc, &tx->phy_data, txp);
+    transmit = true;
+  } else {
+    transmit = phy_procedures_nrUE_TX(UE, proc, &tx->phy_data, txp);
   }
-  // Note: SL non-transmit slots used to leave a stale waveform in txData here (a
-  // previous frame's PSCCH), which the peer kept decoding. This was previously
-  // worked around with an explicit memset of txp; it is now handled by always
-  // calling phy_procedures_nrUE_SL_TX() above, whose OFDM modulator zeros this
-  // slot's txData when no channel is scheduled.
-  RU_write(rxtxD, transmit ? txp : NULL);
+  // the first PRACH slot also fills the TX buffer of the next ones: they waited for it
+  if (tx->next_barrier)
+    dynamic_barrier_join(tx->next_barrier);
+  ue_write_slot(UE, proc, tx->writeBlockSize, tx->absolute_deadline_us, transmit ? txp : NULL, false);
+  if (tx->done)
+    tx->done(tx);
+  free_tx_slot(tx);
+  tx_part_done(UE);
   TracyCZoneEnd(ctx);
 }
 
-static void process_slot_tx_job(void *arg)
+/* The MAC scheduling of the slot is done: the next one can be scheduled */
+static void tx_slot_scheduled(nr_ue_tx_slot_t *tx)
 {
-  nr_rxtx_thread_data_t *data = arg;
-  processSlotTX(arg);
-  __atomic_fetch_add(&data->UE->tx_jobs_completed, 1, __ATOMIC_RELEASE);
+  dynamic_barrier_t *next_barrier = tx->next_barrier;
+  tx->next_barrier = NULL;
+  dynamic_barrier_join(next_barrier);
 }
 
-static void process_slot_tx_pusch_job(void *arg)
+static void tx_encode_final(nr_ue_tx_slot_t *tx)
 {
-  nr_rxtx_thread_data_t *data = arg;
-  processSlotTX_pusch(arg);
-  __atomic_fetch_add(&data->UE->tx_jobs_completed, 1, __ATOMIC_RELEASE);
+  nr_ue_ulsch_encode_final(tx->UE,
+                           tx->proc.frame_tx,
+                           tx->proc.nr_slot_tx,
+                           &tx->phy_data,
+                           &tx->encoding,
+                           tx_transmit,
+                           tx);
 }
 
-typedef struct {
-  nr_rxtx_thread_data_t msg;
-  nr_ue_tx_slot_t tx;
-} nr_ue_tx_control_msg_t;
+static void tx_prach_prepared(nr_ue_prach_tx_t *prach, void *arg)
+{
+  nr_ue_tx_slot_t *tx = arg;
+  tx->phy_data.prach = prach;
+  tx_encode_final(tx);
+}
+
+static void tx_sidelink(nr_ue_tx_slot_t *tx)
+{
+  const UE_nr_rxtx_proc_t *proc = &tx->proc;
+  PHY_VARS_NR_UE *UE = tx->UE;
+  nr_phy_data_tx_t *phy_data = &tx->phy_data;
+  // trigger L2 to run ue_sidelink_scheduler thru IF module
+  if (UE->if_inst != NULL && UE->if_inst->sl_indication != NULL) {
+    start_meas(&UE->ue_ul_indication_stats);
+    nr_sidelink_indication_t sl_indication = {.module_id = UE->Mod_id,
+                                              .hfn_tx = proc->hfn_tx,
+                                              .frame_tx = proc->frame_tx,
+                                              .slot_tx = proc->nr_slot_tx,
+                                              .hfn_rx = proc->hfn_rx,
+                                              .frame_rx = proc->frame_rx,
+                                              .slot_rx = proc->nr_slot_rx,
+                                              .slot_type = SIDELINK_SLOT_TYPE_TX,
+                                              .phy_data = phy_data};
+
+    UE->if_inst->sl_indication(&sl_indication);
+    stop_meas(&UE->ue_ul_indication_stats);
+  }
+  tx_slot_scheduled(tx);
+
+  if (phy_data->sl_tx_action)
+    AssertFatal((phy_data->sl_tx_action >= SL_NR_CONFIG_TYPE_TX_PSBCH && phy_data->sl_tx_action < SL_NR_CONFIG_TYPE_TX_MAXIMUM),
+                "Incorrect SL TX Action Scheduled\n");
+  if (phy_data->sl_tx_action == SL_NR_CONFIG_TYPE_TX_PSCCH_PSSCH
+      || phy_data->sl_tx_action == SL_NR_CONFIG_TYPE_TX_PSCCH_PSSCH_PSFCH)
+    nr_ue_slsch_encode(UE, proc->frame_tx, proc->nr_slot_tx, phy_data, &tx->encoding, tx_transmit, tx);
+  else
+    tx_transmit(tx);
+}
+
+/* Control part of a TX slot: schedules what remains of the slot (the UCI), then transmits */
+static void tx_control_part(void *arg)
+{
+  TracyCZone(ctx, true);
+  nr_ue_tx_slot_t *tx = arg;
+  const UE_nr_rxtx_proc_t *proc = &tx->proc;
+  PHY_VARS_NR_UE *UE = tx->UE;
+  LOG_D(PHY, "SlotTx %d.%d => slot type %d\n", proc->frame_tx, proc->nr_slot_tx, proc->tx_slot_type);
+
+  const bool ul_slot = SLOT_HAS_UL(proc->tx_slot_type);
+  tx->sidelink = ul_slot && UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT;
+  if (tx->sidelink) {
+    tx_sidelink(tx);
+    TracyCZoneEnd(ctx);
+    return;
+  }
+
+  // trigger L2 to run ue_scheduler thru IF module: what the PUSCH data part did not schedule
+  // MAC prepares PRACH ahead of its slot, which can come after DL slots: tell it of every slot
+  // [TODO] mapping right after NR initial sync
+  if ((ul_slot || UE->sl_mode != SL_MODE2_SUPPORTED) && UE->if_inst != NULL && UE->if_inst->ul_indication != NULL) {
+    start_meas(&UE->ue_ul_indication_stats);
+    tx->ul_indication.empty_tx_slot = !UE->fd_ifdevice && tx->writeBlockSize == 0;
+    UE->if_inst->ul_indication(&tx->ul_indication);
+    stop_meas(&UE->ue_ul_indication_stats);
+  }
+
+  NR_UE_PRACH *prach = UE->prach_vars[0];
+  const bool prach_slot = ul_slot && prach->tx_frame[proc->nr_slot_tx] == proc->frame_tx;
+  // for L839, the first PRACH slot also fills the TX buffer of the next ones: they wait for it, see tx_transmit()
+  if (!prach_slot)
+    tx_slot_scheduled(tx);
+  nr_ue_prach_tx_t *prach_tx = prach_slot && prach->prach_pdu.prach_slot == proc->nr_slot_tx ? nr_ue_prach_take(prach) : NULL;
+  if (prach_tx)
+    nr_ue_prach_use(prach_tx, tx_prach_prepared, tx);
+  else if (ul_slot)
+    tx_encode_final(tx);
+  else
+    tx_transmit(tx);
+  TracyCZoneEnd(ctx);
+}
+
+static void start_tx_pusch_part(void *arg)
+{
+  push_tx_part(arg, tx_pusch_part);
+}
+
+static void start_tx_control_part(void *arg)
+{
+  push_tx_part(arg, tx_control_part);
+}
 
 void nr_ue_schedule_tx_slot(PHY_VARS_NR_UE *UE,
                             const UE_nr_rxtx_proc_t *proc,
                             int writeBlockSize,
                             uint64_t absolute_deadline_us,
-                            Actor_t *ul_actors,
                             uint64_t slot_and_frame,
                             uint64_t next_slot_and_frame,
                             int wait_for_dlsch,
                             bool wait_for_prev_slot,
-                            void (*pusch_job)(void *),
-                            void (*control_job)(void *))
+                            void (*done)(nr_ue_tx_slot_t *tx))
 {
   const int idx = slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS;
   const int next_idx = next_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS;
 
-  notifiedFIFO_elt_t *control = newNotifiedFIFO_elt(sizeof(nr_ue_tx_control_msg_t), 0, 0, control_job);
-  nr_ue_tx_control_msg_t *c = NotifiedFifoData(control);
-  memset(c, 0, sizeof(*c));
-  c->msg.proc = *proc;
-  c->msg.UE = UE;
-  c->msg.writeBlockSize = writeBlockSize;
-  c->msg.absolute_deadline_us = absolute_deadline_us;
-  c->msg.ul_actors = ul_actors;
-  c->msg.tx = &c->tx;
+  nr_ue_tx_slot_t *tx = new_tx_slot(UE);
+  tx->UE = UE;
+  tx->proc = *proc;
+  tx->writeBlockSize = writeBlockSize;
+  tx->absolute_deadline_us = absolute_deadline_us;
+  tx->control_barrier = &UE->process_slot_tx_barriers[idx];
   // the next slot is scheduled once the MAC scheduling of this one is done
-  c->msg.next_barrier = &UE->process_slot_tx_data_barriers[next_idx];
+  tx->next_barrier = &UE->process_slot_tx_data_barriers[next_idx];
+  tx->done = done;
+  memset(&tx->phy_data, 0, sizeof(tx->phy_data));
 
-  notifiedFIFO_elt_t *pusch = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), 0, 0, pusch_job);
-  nr_rxtx_thread_data_t *p = NotifiedFifoData(pusch);
-  p->proc = *proc;
-  p->UE = UE;
-  p->writeBlockSize = 0;
-  p->absolute_deadline_us = 0;
-  p->ul_actors = ul_actors;
-  p->tx = &c->tx; // the control job runs after the PUSCH data job, and frees it
-  p->next_barrier = &UE->process_slot_tx_barriers[idx];
-
-  dynamic_barrier_update(&UE->process_slot_tx_barriers[idx], wait_for_dlsch + 1, start_process_slot_tx, control);
-  dynamic_barrier_update(&UE->process_slot_tx_data_barriers[idx], wait_for_prev_slot ? 1 : 0, start_process_slot_tx, pusch);
+  // the control part starts after the PUSCH data part
+  dynamic_barrier_update(tx->control_barrier, wait_for_dlsch + 1, start_tx_control_part, tx);
+  dynamic_barrier_update(&UE->process_slot_tx_data_barriers[idx], wait_for_prev_slot ? 1 : 0, start_tx_pusch_part, tx);
 }
 
-void nr_ue_reset_tx_barriers(PHY_VARS_NR_UE *UE)
+void nr_ue_init_tx_slots(PHY_VARS_NR_UE *UE)
+{
+  mutexinit(UE->tx_mutex);
+  condinit(UE->tx_idle);
+  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
+    dynamic_barrier_init(&UE->process_slot_tx_data_barriers[i]);
+    dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
+  }
+}
+
+void nr_ue_reset_tx_slots(PHY_VARS_NR_UE *UE)
 {
   for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
-    dynamic_barrier_reset(&UE->process_slot_tx_barriers[i]);
+    // of the same slot, that waits in the first at least
+    dynamic_barrier_t *control = &UE->process_slot_tx_barriers[i];
+    if (control->callback_arg)
+      free_tx_slot(control->callback_arg);
+    control->callback_arg = NULL;
+    dynamic_barrier_reset(control);
+    UE->process_slot_tx_data_barriers[i].callback_arg = NULL;
     dynamic_barrier_reset(&UE->process_slot_tx_data_barriers[i]);
   }
 }
 
-static void flush_ue_jobs(PHY_VARS_NR_UE *UE, Actor_t *ul_actors)
+void nr_ue_wait_jobs(PHY_VARS_NR_UE *UE)
 {
+  // the TX slots start no DL job
   job_runner_wait_idle(&UE->dl_jobs);
+  mutexlock(UE->tx_mutex);
+  while (UE->num_running_tx > 0)
+    condwait(UE->tx_idle, UE->tx_mutex);
+  mutexunlock(UE->tx_mutex);
+}
 
-  // Main-thread admission has stopped. A TX predecessor can still enqueue its
-  // successor behind an actor's flush sentinel, so drain the finite admitted
-  // chain until an entire sweep completes without another TX job returning.
-  uint64_t completed;
-  do {
-    completed = __atomic_load_n(&UE->tx_jobs_completed, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++)
-      flush_actor(&ul_actors[i]);
-  } while (completed != __atomic_load_n(&UE->tx_jobs_completed, __ATOMIC_ACQUIRE));
+void nr_ue_free_tx_slots(PHY_VARS_NR_UE *UE)
+{
+  nr_ue_wait_jobs(UE);
+  nr_ue_reset_tx_slots(UE);
+  while (UE->free_tx_slots) {
+    nr_ue_tx_slot_t *tx = UE->free_tx_slots;
+    UE->free_tx_slots = tx->next;
+    nr_ue_sch_encoding_free(&tx->encoding);
+    free(tx);
+  }
+  conddestroy(UE->tx_idle);
+  mutexdestroy(UE->tx_mutex);
 }
 
 static uint64_t get_carrier_frequency(const int N_RB, const int mu, const uint32_t pointA_freq_khz)
@@ -773,13 +862,13 @@ static uint64_t get_carrier_frequency(const int N_RB, const int mu, const uint32
   return carrier_freq;
 }
 
-static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE, Actor_t *ul_actors)
+static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE)
 {
   NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   // Start synchronization with a target gNB
   if (UE->synch_request.received_synch_request == 1) {
     // Finish old-cell jobs before changing their radio configuration or HARQ state.
-    flush_ue_jobs(UE, ul_actors);
+    nr_ue_wait_jobs(UE);
     nr_ue_prach_reset(UE->prach_vars[0]);
 
     // if upper layers signal BW scan we do as instructed by command line parameter
@@ -1184,60 +1273,12 @@ void trs_freq_correction(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, int 
   nrue_ru_set_freq(ue, ul_carrier, dl_carrier, correction);
 }
 
-/* Parse --actor-affinity into cores[]. Returns number of cores. Empty/NULL -> 0. */
-static int parse_actor_affinity(const char *params, int *cores, int max_cores)
-{
-  if (params == NULL || params[0] == '\0')
-    return 0;
-
-  char *cpy = strdup(params);
-  AssertFatal(cpy != NULL, "Memory exhausted\n");
-  int n = 0;
-  char *saveptr = NULL;
-  for (char *tok = strtok_r(cpy, ",", &saveptr); tok != NULL; tok = strtok_r(NULL, ",", &saveptr)) {
-    AssertFatal(n < max_cores, "actor-affinity has more than %d entries\n", max_cores);
-    cores[n++] = atoi(tok);
-  }
-  free(cpy);
-  return n;
-}
-
-/* Assign one core from the shared pool to each UL actor.
- * If a spare remains, pin SYNC too (sync_actor may be NULL: none). Leave everyone at
- * -1 when actor-affinity is unset. The actors live as long as the thread owning them. */
-void init_ue_actors(Actor_t *sync_actor, Actor_t *ul_actors)
-{
-  const nrUE_params_t *p = get_nrUE_params();
-  const int need = p->num_ul_actors;
-  int cores[64] = {0};
-  const int have = parse_actor_affinity(p->actor_affinity, cores, sizeof(cores) / sizeof(cores[0]));
-  AssertFatal(have == 0 || have >= need, "actor-affinity has %d entries but needs at least num-ul-actors (%d)\n", have, need);
-
-  int idx = 0;
-  const int sync_core = (have > need) ? cores[need] : -1;
-  if (sync_actor)
-    init_actor(sync_actor, "SYNC_", sync_core);
-
-  for (int i = 0; i < p->num_ul_actors; i++) {
-    const int core = (have > 0) ? cores[idx++] : -1;
-    init_actor(&ul_actors[i], "UL_", core);
-  }
-  if (have > 0)
-    LOG_I(PHY,
-          "Pinned actors from actor-affinity=%s (UL %d, SYNC %d)%s\n",
-          p->actor_affinity,
-          p->num_ul_actors,
-          sync_core,
-          have > need + 1 ? " (extra cores unused)" : "");
-}
-
 /* Start the TX processing of the slot. It runs in parallel with RX slot processing: rx_to_tx is the limit to get the UL
    data to encode from a RX slot */
 static void ue_thread_schedule_tx_slot(PHY_VARS_NR_UE *UE,
                                        const UE_nr_rxtx_proc_t *proc_tx,
                                        int writeBlockSize,
                                        uint64_t absolute_deadline_us,
-                                       Actor_t *ul_actors,
                                        int nb_slot_frame,
                                        uint64_t next_slot_and_frame,
                                        int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRAME],
@@ -1249,13 +1290,11 @@ static void ue_thread_schedule_tx_slot(PHY_VARS_NR_UE *UE,
                          proc_tx,
                          writeBlockSize,
                          absolute_deadline_us,
-                         ul_actors,
                          slot_and_frame,
                          next_slot_and_frame,
                          tx_wait_for_dlsch[slot],
                          *stream_status == STREAM_STATUS_SYNCED,
-                         process_slot_tx_pusch_job,
-                         process_slot_tx_job);
+                         NULL);
   *stream_status = STREAM_STATUS_SYNCED;
   tx_wait_for_dlsch[slot] = 0;
 }
@@ -1283,12 +1322,9 @@ void *UE_thread(void *arg)
   notifiedFIFO_t freeBlocks;
   initNotifiedFIFO_nothreadSafe(&freeBlocks);
 
-  const int num_ul_actors = get_nrUE_params()->num_ul_actors;
   Actor_t sync_actor;
-  // zero-length VLAs are undefined (C11 6.7.6.2), hence the size-1 floor
-  Actor_t ul_actors[num_ul_actors > 0 ? num_ul_actors : 1];
-  __atomic_store_n(&UE->tx_jobs_completed, 0, __ATOMIC_RELAXED);
-  init_ue_actors(&sync_actor, ul_actors);
+  const char *affinity = get_nrUE_params()->actor_affinity;
+  init_actor(&sync_actor, "SYNC_", affinity && *affinity ? atoi(affinity) : -1);
   nr_ue_dl_jobs_init(UE, get_nrUE_params()->num_dl_actors > 0 ? &get_nrUE_params()->Tpool : NULL);
 
   const double ntn_init_time_drift = get_nrUE_params()->ntn_init_time_drift;
@@ -1315,10 +1351,7 @@ void *UE_thread(void *arg)
   // --ue-start-spacing: UE instance i starts its first cell search after i times this duration, in received samples
   int start_frames_left = UE->Mod_id * get_nrUE_params()->ue_start_spacing_ms / 10;
 
-  for(int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
-    dynamic_barrier_init(&UE->process_slot_tx_data_barriers[i]);
-    dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
-  }
+  nr_ue_init_tx_slots(UE);
   double shiftForNextFrame = 0.0;
   double timing_remainder = 0.0;
   int intialSyncOffset = 0;
@@ -1416,7 +1449,7 @@ void *UE_thread(void *arg)
     if (!UE->is_synchronized)
       nr_ue_dequeue_rrc_to_mac_msgs(UE);
     /* check if MAC has sent sync request */
-    if (handle_sync_req_from_mac(UE, ul_actors) == 0)
+    if (handle_sync_req_from_mac(UE) == 0)
       continue;
 
     if (!UE->is_synchronized && start_frames_left > 0) {
@@ -1520,7 +1553,7 @@ void *UE_thread(void *arg)
       UE->timing_advance = 0;
       // We have resynchronized, maybe after RF loss so we need to purge any existing context
       memset(tx_wait_for_dlsch, 0, sizeof(tx_wait_for_dlsch));
-      nr_ue_reset_tx_barriers(UE);
+      nr_ue_reset_tx_slots(UE);
       continue;
     }
 
@@ -1612,10 +1645,6 @@ void *UE_thread(void *arg)
        response writes entirely, up to nb_search_space */
     curMsgRx->proc = curMsg.proc;
     curMsgRx->UE = UE;
-    curMsgRx->writeBlockSize = 0;
-    curMsgRx->next_barrier = NULL;
-    curMsgRx->absolute_deadline_us = 0;
-    curMsgRx->ul_actors = NULL;
     nr_phy_data_t *phy_data_rx = &curMsgRx->phy_data;
     _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
     nr_ue_reset_phy_data_rx(phy_data_rx);
@@ -1695,7 +1724,6 @@ void *UE_thread(void *arg)
                                  &proc_tx,
                                  writeBlockSize,
                                  absolute_deadline_us,
-                                 ul_actors,
                                  nb_slot_frame,
                                  next_tx_slot_and_frame,
                                  tx_wait_for_dlsch,
@@ -1741,17 +1769,15 @@ void *UE_thread(void *arg)
                                  &proc_tx,
                                  writeBlockSize,
                                  absolute_deadline_us,
-                                 ul_actors,
                                  nb_slot_frame,
                                  next_tx_slot_and_frame,
                                  tx_wait_for_dlsch,
                                  &stream_status);
   }
   LOG_W(NR_PHY, "UE main thread is ending\n");
-  // DL decodings start TX slots on the UL actors
+  // DL decodings start TX slots
+  nr_ue_free_tx_slots(UE);
   job_runner_free(&UE->dl_jobs);
-  for (int i = 0; i < num_ul_actors; i++)
-    shutdown_actor(&ul_actors[i]);
   destroy_actor(&sync_actor);
   return NULL;
 }

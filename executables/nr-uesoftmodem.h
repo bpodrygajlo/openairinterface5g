@@ -27,12 +27,9 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_FREQ_SYNC_I            "coefficient for Integrating part of continuous frequency offset compensation PI controller\n"
 #define  CONFIG_HLP_CONT_FO_COMP           "Enable continuous frequency offset (FO) estimation and (pre-)compensation and specify main FO source (1 = local oscillator, 2 = Doppler shift, 3 = Don't consider residual DL FO in UL FO pre-compensation)\n"
 #define  CONFIG_HLP_AGC                    "Rx Gain control used for UE\n"
-#define  CONFIG_HLP_NUM_UL_ACTORS          "Number of UL actors to use. Set to 0 to disable UL actor framework and do processing inline\n"
 #define CONFIG_HLP_NUM_DL_ACTORS \
   "Number of DL slots processed in parallel in the thread pool. Set to 0 to process each DL slot inline\n"
-#define CONFIG_HLP_ACTOR_AFFINITY                                                                      \
-  "Comma-separated cores for the UL actors (and SYNC if one spare). Must have at least num-ul-actors " \
-  "entries; omit for no affinity\n"
+#define CONFIG_HLP_ACTOR_AFFINITY "Core of the SYNC actor (initial synchronization); omit for no affinity\n"
 #define  CONFIG_HLP_DISABLE_BLIND_SEARCH   "Disable blind search for UE searches by neighboring cells\n"
 #define CONFIG_HLP_UE_START_SPACING \
   "Delay in ms between the first cell search of consecutive UE instances (--num-ues), to spread their random accesses\n"
@@ -85,7 +82,6 @@ extern uint16_t ue_id_g;
   {"freq-sync-I",                  CONFIG_HLP_FREQ_SYNC_I,     0,               .dblptr=&(nrUE_params.freq_sync_I),          .defdblval=0.001,  TYPE_DOUBLE,   0}, \
   {"cont-fo-comp",                 CONFIG_HLP_CONT_FO_COMP,    0,               .iptr=&(nrUE_params.cont_fo_comp),           .defintval=0,      TYPE_INT,      0}, \
   {"agc",                          CONFIG_HLP_AGC,             PARAMFLAG_BOOL,  .iptr=&(nrUE_params.agc),                    .defintval=0,      TYPE_INT,      0}, \
-  {"num-ul-actors",                CONFIG_HLP_NUM_UL_ACTORS,   0,               .iptr=&nrUE_params.num_ul_actors,            .defintval=2,      TYPE_INT,      0}, \
   {"num-dl-actors",                CONFIG_HLP_NUM_DL_ACTORS,   0,               .iptr=&nrUE_params.num_dl_actors,            .defintval=4,      TYPE_INT,      0}, \
   {"actor-affinity",               CONFIG_HLP_ACTOR_AFFINITY,  0,               .strptr=&nrUE_params.actor_affinity,         .defstrval=NULL,   TYPE_STRING,   0}, \
   {"disable-blind-search",         CONFIG_HLP_DISABLE_BLIND_SEARCH, PARAMFLAG_BOOL, .iptr=&nrUE_params.disable_blind_search, .defintval=0,      TYPE_INT,      0}, \
@@ -134,9 +130,8 @@ typedef struct {
   double rx_gain;
   int vcdflag;
   int tx_max_power;
-  int num_ul_actors;
   int num_dl_actors;
-  /* Shared core pool for actors (see --actor-affinity). NULL means leave them unpinned. */
+  /* Core of the SYNC actor (see --actor-affinity). NULL means leave it unpinned. */
   char *actor_affinity;
   int disable_blind_search;
   int ue_capability_rx2tx;
@@ -164,22 +159,26 @@ void init_nr_ue_vars(PHY_VARS_NR_UE *ue, uint8_t UE_id);
 /* RX slot preprocessing, in this order: MAC indication, PDCCH once its symbols are received, then the rest of the slot */
 void UE_dl_slot_indication(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
 void UE_pdcch_preprocessing(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, int *tx_wait_for_dlsch, nr_phy_data_t *phy_data);
-/* TX of a slot: the PUSCH data job starts once the previous slot is scheduled (wait_for_prev_slot), the control job once the
-   PUSCH data job and the DL decoding of the wait_for_dlsch PDSCHs acknowledged in the slot are done. next_slot_and_frame:
-   the next TX slot scheduled, that the MAC scheduling of this one lets start */
+/* TX of a slot, in the thread pool: the PUSCH data part starts once the previous slot is scheduled (wait_for_prev_slot), the
+   control part once the PUSCH data part and the DL decoding of the wait_for_dlsch PDSCHs acknowledged in the slot are done.
+   next_slot_and_frame: the next TX slot scheduled, that the MAC scheduling of this one lets start.
+   done: optional, called when the slot is transmitted */
 void nr_ue_schedule_tx_slot(PHY_VARS_NR_UE *UE,
                             const UE_nr_rxtx_proc_t *proc,
                             int writeBlockSize,
                             uint64_t absolute_deadline_us,
-                            Actor_t *ul_actors,
                             uint64_t slot_and_frame,
                             uint64_t next_slot_and_frame,
                             int wait_for_dlsch,
                             bool wait_for_prev_slot,
-                            void (*pusch_job)(void *),
-                            void (*control_job)(void *));
-void nr_ue_reset_tx_barriers(PHY_VARS_NR_UE *UE);
-void processSlotTX_pusch(void *arg);
+                            void (*done)(nr_ue_tx_slot_t *tx));
+void nr_ue_init_tx_slots(PHY_VARS_NR_UE *UE);
+/* Waits until no DL slot and no TX slot runs. The TX slots left wait for a barrier that nobody joins. */
+void nr_ue_wait_jobs(PHY_VARS_NR_UE *UE);
+/* After nr_ue_wait_jobs(): drops the TX slots left */
+void nr_ue_reset_tx_slots(PHY_VARS_NR_UE *UE);
+/* After the end of the DL jobs */
+void nr_ue_free_tx_slots(PHY_VARS_NR_UE *UE);
 int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
                         const UE_nr_rxtx_proc_t *proc,
                         int *tx_wait_for_dlsch,

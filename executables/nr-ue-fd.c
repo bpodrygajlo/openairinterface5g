@@ -39,7 +39,6 @@
 #include "executables/nr-ue-fd.h"
 #include "executables/ue_low_phy/device.h"
 #include "common/utils/LOG/log.h"
-#include "common/utils/actor/actor.h"
 #include "common/utils/barrier/barrier.h"
 #include "common/utils/threadPool/notified_fifo.h"
 #include "common/utils/time_manager/time_manager.h"
@@ -53,12 +52,9 @@ extern void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE);
 extern void *nrL1_UE_stats_thread(void *param);
 extern nr_slot_type_t nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot);
 extern int determine_N_TA_offset(PHY_VARS_NR_UE *ue);
-extern void processSlotTX(void *arg);
-extern void start_process_slot_tx(void *arg);
-extern void init_ue_actors(Actor_t *sync_actor, Actor_t *ul_actors);
 
 // Per-TX-slot facts for the slot record, indexed slot % window: the TA is set when
-// the slot is scheduled, the rest while its UL actor processes it. As deep as the
+// the slot is scheduled, the rest while its TX tasks process it. As deep as the
 // TX barrier chain, the furthest the TX pipeline can lag.
 #define FD_SLOT_WINDOW NUM_PROCESS_SLOT_TX_BARRIERS
 // TX lag (scheduled - completed slots) at which the instance gives its pending TX
@@ -71,15 +67,13 @@ typedef struct {
   PHY_VARS_NR_UE *UE;
   nr_ue_fd_ifdevice_t dev;
   ue_low_phy_client_t client;
-  Actor_t *ul_actors;
   uint32_t ta[FD_SLOT_WINDOW];
   uint32_t used[FD_SLOT_WINDOW];
   int prach[FD_SLOT_WINDOW];
   uint64_t prach_abs_slot[FD_SLOT_WINDOW]; // TX slot of a PRACH being generated (set by write_slot before generating it)
   uint64_t declared[FD_SLOT_WINDOW]; // TX slot + 1 when its (empty) record was posted when scheduling it
-  uint64_t last_tx_slot; // last TX slot scheduled (its UL job created)
+  uint64_t last_tx_slot; // last TX slot scheduled
   ue_low_phy_progress_t tx_completed; // highest TX slot completed (or given up)
-  ue_low_phy_progress_t tx_jobs; // UL jobs finished, to tell when the TX chain has stopped
   uint64_t rrc_next_frame; // next frame to tick RRC with: absolute frame in sync, radio frame out of sync
 } fd_ue_t;
 
@@ -176,56 +170,25 @@ fd_write_slot(nr_ue_fd_ifdevice_t *dev, int hfn, int frame, int slot, int nb_ant
   f->used[abs_slot % FD_SLOT_WINDOW] = used;
 }
 
-// UL actor job: the regular TX slot processing, then the slot record. The Low-PHY
-// transmits a slot only once every member has recorded it.
-static void fd_process_slot_tx(void *arg)
+// After the regular TX slot processing: the slot record. The Low-PHY transmits a slot only once every member has recorded it.
+static void fd_tx_slot_done(nr_ue_tx_slot_t *tx)
 {
-  nr_rxtx_thread_data_t *d = arg;
-  fd_ue_t *f = d->UE->fd_ifdevice->priv;
-  const uint64_t abs_slot = abs_slot_of(&d->UE->frame_parms, d->proc.hfn_tx, d->proc.frame_tx, d->proc.nr_slot_tx);
+  fd_ue_t *f = tx->UE->fd_ifdevice->priv;
+  const uint64_t abs_slot = abs_slot_of(&tx->UE->frame_parms, tx->proc.hfn_tx, tx->proc.frame_tx, tx->proc.nr_slot_tx);
   const int w = abs_slot % FD_SLOT_WINDOW;
-  f->used[w] = 0;
-  f->prach[w] = -1;
-  processSlotTX(arg);
   if (f->declared[w] != abs_slot + 1)
     ue_low_phy_client_slot_done(&f->client, abs_slot, f->used[w], f->prach[w], f->ta[w]);
   ue_low_phy_progress_raise(&f->tx_completed, abs_slot);
-  ue_low_phy_progress_add(&f->tx_jobs, 1);
-}
-
-// PUSCH data job of a TX slot: counted with the TX jobs, as it starts the control job of its slot.
-static void fd_process_slot_tx_pusch(void *arg)
-{
-  nr_rxtx_thread_data_t *d = arg;
-  fd_ue_t *f = d->UE->fd_ifdevice->priv;
-  processSlotTX_pusch(arg);
-  ue_low_phy_progress_add(&f->tx_jobs, 1);
-}
-
-static void fd_flush(fd_ue_t *f)
-{
-  job_runner_wait_idle(&f->UE->dl_jobs);
-  for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++)
-    flush_actor(f->ul_actors + i);
 }
 
 // Gives up every scheduled TX slot and restarts the TX chain: the slots are declared
-// empty first, so UL actors waiting for room in the port return, then flushed.
+// empty first.
 static void fd_restart_tx(fd_ue_t *f, int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRAME], enum stream_status_e *stream_status)
 {
   PHY_VARS_NR_UE *UE = f->UE;
   ue_low_phy_client_drop_through(&f->client, f->last_tx_slot);
-  fd_flush(f);
-  // A TX job starts the next one through its barrier while running, possibly behind
-  // a flush: flush the UL actors until a whole round runs no job, so the chain has
-  // stopped before its barriers are reset.
-  for (uint64_t before = ue_low_phy_progress_get(&f->tx_jobs);; before = ue_low_phy_progress_get(&f->tx_jobs)) {
-    for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++)
-      flush_actor(f->ul_actors + i);
-    if (ue_low_phy_progress_get(&f->tx_jobs) == before)
-      break;
-  }
-  nr_ue_reset_tx_barriers(UE);
+  nr_ue_wait_jobs(UE);
+  nr_ue_reset_tx_slots(UE);
   memset(tx_wait_for_dlsch, 0, NR_MAX_SLOTS_PER_FRAME * sizeof(int));
   *stream_status = STREAM_STATUS_UNSYNC;
   ue_low_phy_progress_raise(&f->tx_completed, f->last_tx_slot);
@@ -289,10 +252,7 @@ static void *UE_fd_thread(void *arg)
   const int rx2tx = get_nrUE_params()->ue_capability_rx2tx;
 
   InitSinLUT();
-  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
-    dynamic_barrier_init(&UE->process_slot_tx_data_barriers[i]);
-    dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
-  }
+  nr_ue_init_tx_slots(UE);
   UE->max_pos_acc = get_nrUE_params()->time_sync_I
                         ? get_nrUE_params()->ntn_init_time_drift * 1e-6 * fp->samples_per_frame / get_nrUE_params()->time_sync_I
                         : 0;
@@ -338,7 +298,7 @@ static void *UE_fd_thread(void *arg)
       f->rrc_next_frame = next_slot / nb_slot_frame;
       stream_status = STREAM_STATUS_UNSYNC;
       memset(tx_wait_for_dlsch, 0, sizeof(tx_wait_for_dlsch));
-      nr_ue_reset_tx_barriers(UE);
+      nr_ue_reset_tx_slots(UE);
       ta_samples = UINT32_MAX;
       // As after a monolithic sync: the TA of a previous connection does not apply.
       UE->timing_advance = 0;
@@ -394,7 +354,9 @@ static void *UE_fd_thread(void *arg)
     // Another member stalling the Low-PHY backs this instance's TX up; give the
     // backlog up before the TX barrier chain wraps.
     const uint64_t tx_completed = ue_low_phy_progress_get(&f->tx_completed);
-    if (f->last_tx_slot > tx_completed + FD_MAX_TX_LAG) {
+    const uint64_t abs_slot_tx = next_slot + rx2tx;
+    const bool room = ue_low_phy_client_has_room(c, abs_slot_tx);
+    if (!room || f->last_tx_slot > tx_completed + FD_MAX_TX_LAG) {
       LOG_W(NR_PHY,
             "[fd-ue] UE %d: TX %lu slots behind (Low-PHY waiting for a member), giving up slots up to %lu\n",
             UE->Mod_id,
@@ -406,7 +368,6 @@ static void *UE_fd_thread(void *arg)
     const uint64_t absolute_slot = next_slot++;
     const uint64_t abs_frame_rx = absolute_slot / nb_slot_frame;
     const int slot_nr = absolute_slot % nb_slot_frame;
-    const uint64_t abs_slot_tx = absolute_slot + rx2tx;
     const uint64_t abs_frame_tx = abs_slot_tx / nb_slot_frame;
 
     // Steer the shared RX/TX boundary once per frame, as UE_thread() does (only
@@ -455,8 +416,13 @@ static void *UE_fd_thread(void *arg)
     }
     f->ta[abs_slot_tx % FD_SLOT_WINDOW] = new_ta;
     f->last_tx_slot = abs_slot_tx;
-    // A slot processSlotTX() will not transmit in is complete already: tell the
-    // Low-PHY now, so a burst before it ends without waiting for this slot's TX job.
+    // Without room its TX tasks would wait for the Low-PHY: nothing is sent.
+    if (!room)
+      ue_low_phy_client_drop_through(c, abs_slot_tx);
+    f->used[abs_slot_tx % FD_SLOT_WINDOW] = 0;
+    f->prach[abs_slot_tx % FD_SLOT_WINDOW] = -1;
+    // A slot that cannot have UL is complete already: tell the
+    // Low-PHY now, so a burst before it ends without waiting for this slot's TX tasks.
     f->declared[abs_slot_tx % FD_SLOT_WINDOW] = 0;
     const bool may_send = SLOT_HAS_UL(curMsg.proc.tx_slot_type);
     if (!may_send && ue_low_phy_client_try_slot_done(c, abs_slot_tx, 0, -1, new_ta))
@@ -464,19 +430,17 @@ static void *UE_fd_thread(void *arg)
 
     nr_ue_submit_dl_slot(UE, curMsgRx);
 
-    // writeBlockSize 0: processSlotTX()'s RU_write() does nothing, the Low-PHY transmits.
+    // writeBlockSize 0: no write to a radio, the Low-PHY transmits.
     const int slot_tx = curMsg.proc.nr_slot_tx;
     nr_ue_schedule_tx_slot(UE,
                            &curMsg.proc,
                            0,
                            0,
-                           f->ul_actors,
                            abs_slot_tx,
                            abs_slot_tx + 1,
                            tx_wait_for_dlsch[slot_tx],
                            stream_status == STREAM_STATUS_SYNCED,
-                           fd_process_slot_tx_pusch,
-                           fd_process_slot_tx);
+                           fd_tx_slot_done);
     stream_status = STREAM_STATUS_SYNCED;
     tx_wait_for_dlsch[slot_tx] = 0;
   }
@@ -516,11 +480,6 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
     AssertFatal(f, "OOM\n");
     f->UE = UE;
     ue_low_phy_progress_init(&f->tx_completed, 0);
-    ue_low_phy_progress_init(&f->tx_jobs, 0);
-    const int num_ul_actors = get_nrUE_params()->num_ul_actors;
-    f->ul_actors = calloc(num_ul_actors > 0 ? num_ul_actors : 1, sizeof(*f->ul_actors));
-    AssertFatal(f->ul_actors, "OOM\n");
-    init_ue_actors(NULL, f->ul_actors);
     nr_ue_dl_jobs_init(UE, get_nrUE_params()->num_dl_actors > 0 ? &get_nrUE_params()->Tpool : NULL);
     AssertFatal(ue_low_phy_client_open(ue_low_phy_device_port(fd_device), &f->client) == 0,
                 "[fd-ue] UE Low-PHY port has no free client slot for UE %d\n",
@@ -549,7 +508,7 @@ static void join_thread(pthread_t thread)
   AssertFatal(ret == 0, "ret=%d\n", ret);
 }
 
-// After oai_exit: every instance's thread and actors stop before the port goes away.
+// After oai_exit: every instance's thread and jobs stop before the port goes away.
 void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
 {
   // Every instance's thread is stopped and asks to leave (without waiting) before any
@@ -564,19 +523,16 @@ void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   for (int u = 0; u < num_ues; u++) {
     PHY_VARS_NR_UE *UE = UE_list[u];
     fd_ue_t *f = UE->fd_ifdevice->priv;
-    // DL decodings start TX slots on the UL actors
+    // DL decodings start TX slots
+    nr_ue_free_tx_slots(UE);
     job_runner_free(&UE->dl_jobs);
-    for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++)
-      shutdown_actor(&f->ul_actors[i]);
     if (!IS_SOFTMODEM_NOSTATS)
       join_thread(UE->stat_thread);
     if (!ue_low_phy_client_leave(&f->client, f->last_tx_slot, 200000))
       LOG_W(NR_PHY, "[fd-ue] UE %d: Low-PHY did not confirm leaving\n", UE->Mod_id);
     UE->fd_ifdevice = NULL;
     ue_low_phy_client_close(&f->client);
-    free(f->ul_actors);
     ue_low_phy_progress_destroy(&f->tx_completed);
-    ue_low_phy_progress_destroy(&f->tx_jobs);
     free(f);
   }
   ue_low_phy_device_destroy(fd_device);

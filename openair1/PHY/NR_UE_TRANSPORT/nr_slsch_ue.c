@@ -62,6 +62,67 @@ static void nr_pssch_sci2_scrambling(uint32_t *in, uint32_t size, uint32_t Nid, 
 
 int dmrs_pscch_mask[2] = {7,15} ;
 
+/* PSSCH coded bits, and REs of the SCI2 */
+static unsigned int pssch_coded_bits(const sl_nr_tx_config_pscch_pssch_pdu_t *pdu, int *sci2_re)
+{
+  const int start_symbol = 1 + pdu->pssch_startsym;
+  const int number_of_symbols = pdu->pssch_numsym;
+  const int nb_rb = pdu->l_subch * pdu->subchannel_size;
+  int number_dmrs_symbols = 0;
+  for (int i = start_symbol; i < start_symbol + number_of_symbols; i++)
+    number_dmrs_symbols += (pdu->dmrs_symbol_position >> i) & 0x01;
+  const int nb_dmrs_re_per_rb = get_num_dmrs_re_per_rb(pusch_dmrs_type1, 1);
+  *sci2_re = get_NREsci2(pdu->sci2_alpha_times_100,
+                         pdu->sci2_payload_len,
+                         pdu->sci2_beta_offset,
+                         pdu->pssch_numsym,
+                         pdu->pscch_numsym,
+                         pdu->pscch_numrbs,
+                         pdu->l_subch,
+                         pdu->subchannel_size,
+                         pdu->target_coderate);
+  AssertFatal(pdu->pscch_numsym == 2 || pdu->pscch_numsym == 3, "illegal pscch_numsym %d\n", pdu->pscch_numsym);
+  const int sci1_dmrs_overlap = pdu->dmrs_symbol_position & dmrs_pscch_mask[pdu->pscch_numsym - 2];
+  const int sci1_re = pdu->pscch_numsym * pdu->pscch_numrbs * NR_NB_SC_PER_RB;
+  const int num_CSI_REs = 0;
+  return nr_get_G_SL(nb_rb,
+                     number_of_symbols,
+                     nb_dmrs_re_per_rb,
+                     number_dmrs_symbols,
+                     sci1_dmrs_overlap,
+                     sci1_re,
+                     pdu->pscch_numrbs,
+                     *sci2_re,
+                     num_CSI_REs,
+                     pdu->mod_order,
+                     pdu->num_layers);
+}
+
+void nr_ue_slsch_encode(PHY_VARS_NR_UE *UE,
+                        int frame,
+                        int slot,
+                        nr_phy_data_tx_t *phy_data,
+                        nr_ue_sch_encoding_t *encoding,
+                        void (*done)(void *done_arg),
+                        void *done_arg)
+{
+  const sl_nr_tx_config_pscch_pssch_pdu_t *pdu = &phy_data->nr_sl_pssch_pscch_pdu;
+  int sci2_re;
+  const unsigned int G = pssch_coded_bits(pdu, &sci2_re);
+  // see also
+  const uint32_t A = pdu->tb_size << 3;
+  const float Coderate = (float)(pdu->target_coderate) / 10240.0f;
+  const bool is_BG2 = (A <= 292) || ((A <= 3824) && (Coderate <= 0.6667)) || (Coderate <= 0.25);
+  const int BG = is_BG2 ? 2 : 1;
+  phy_data->slsch_encoded = true; // read after done
+  if (nr_ulsch_pre_encoding(&UE->sl_harq_processes[pdu->harq_pid], pdu->tb_size, pdu->num_layers, BG) == 0
+      && nr_slsch_encoding(UE, encoding, pdu, frame, slot, G, done, done_arg) == 0)
+    return;
+  phy_data->slsch_encoded = false;
+  if (done)
+    done(done_arg);
+}
+
 void nr_ue_slsch_procedures(PHY_VARS_NR_UE *UE,
                             const unsigned char harq_pid,
                             const uint32_t frame,
@@ -112,25 +173,13 @@ void nr_ue_slsch_procedures(PHY_VARS_NR_UE *UE,
   nb_dmrs_re_per_rb = get_num_dmrs_re_per_rb(dmrs_type, cdm_grps_no_data);
 
   // TbD num_of_mod_symbols is set but never used
-  uint16_t num_CSI_REs = 0;
   N_RE_prime = NR_NB_SC_PER_RB * number_of_symbols - nb_dmrs_re_per_rb * number_dmrs_symbols - N_PRB_oh;
   harq_process_ul_ue->num_of_mod_symbols = N_RE_prime*nb_rb;
 
   /////////////////////////ULSCH coding/////////////////////////
   ///////////
-  int sci2_re = get_NREsci2(pscch_pssch_pdu->sci2_alpha_times_100,
-                            pscch_pssch_pdu->sci2_payload_len,
-                            pscch_pssch_pdu->sci2_beta_offset,
-                            pscch_pssch_pdu->pssch_numsym,
-                            pscch_pssch_pdu->pscch_numsym,
-                            pscch_pssch_pdu->pscch_numrbs,
-                            pscch_pssch_pdu->l_subch,
-                            pscch_pssch_pdu->subchannel_size,
-			    pscch_pssch_pdu->target_coderate);
-  AssertFatal(pscch_pssch_pdu->pscch_numsym==2 || pscch_pssch_pdu->pscch_numsym==3,"illegal pscch_numsym %d\n",pscch_pssch_pdu->pscch_numsym);
-  int sci1_dmrs_overlap = pscch_pssch_pdu->dmrs_symbol_position & dmrs_pscch_mask[pscch_pssch_pdu->pscch_numsym-2];
-  uint16_t sci1_re = pscch_pssch_pdu->pscch_numsym * pscch_pssch_pdu->pscch_numrbs * NR_NB_SC_PER_RB;
-  unsigned int G = nr_get_G_SL(nb_rb, number_of_symbols, nb_dmrs_re_per_rb, number_dmrs_symbols, sci1_dmrs_overlap, sci1_re, pscch_pssch_pdu->pscch_numrbs, sci2_re, num_CSI_REs, mod_order, Nl);
+  int sci2_re;
+  unsigned int G = pssch_coded_bits(pscch_pssch_pdu, &sci2_re);
 
   uint32_t Gsci2 = sci2_re*2*Nl;
   ws_trace_t tmp = {.nr = true,
@@ -147,18 +196,9 @@ void nr_ue_slsch_procedures(PHY_VARS_NR_UE *UE,
                     .oob_event_value = 0};
   trace_pdu(&tmp);
 
-  // see also
-  uint32_t A = pscch_pssch_pdu->tb_size<<3;
-  float Coderate = (float) (pscch_pssch_pdu->target_coderate) / 10240.0f;
-  bool is_BG2 = (A <= 292) || ((A <= 3824) && (Coderate <= 0.6667)) || (Coderate <= 0.25);
-  uint8_t BG = is_BG2 ? 2 : 1;
-  if (nr_ulsch_pre_encoding(harq_process_ul_ue, pscch_pssch_pdu->tb_size, pscch_pssch_pdu->num_layers, BG) == -1)
+  if (!phy_data->slsch_encoded)
     return;
 
-  if (nr_slsch_encoding(UE, pscch_pssch_pdu, harq_pid, frame, slot, G) == -1)
-    return;
-
-  
   uint32_t sci2_encoded_output[sci2_re*2];
   
   if (pscch_pssch_pdu) {

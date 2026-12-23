@@ -836,29 +836,35 @@ static bool same_uci_rate_matching(const nfapi_nr_ue_pusch_uci_t *a, const nfapi
          && a->beta_offset_csi2 == b->beta_offset_csi2;
 }
 
-void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE, const uint32_t frame, const uint8_t slot, nr_phy_data_tx_t *phy_data)
+/// Returns true if the encoding is started: done is called
+static bool ulsch_encoding_start(PHY_VARS_NR_UE *UE,
+                                 int frame,
+                                 int slot,
+                                 nr_phy_data_tx_t *phy_data,
+                                 nr_ue_sch_encoding_t *encoding,
+                                 void (*done)(void *done_arg),
+                                 void *done_arg)
 {
   nr_ue_ulsch_encoded_t *enc = &phy_data->ulsch_encoded;
   enc->valid = false;
   if (phy_data->ulsch.status != NR_ACTIVE)
-    return;
+    return false;
 
   const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &phy_data->ulsch.pusch_pdu;
   NR_UL_UE_HARQ_t *harq_process_ul_ue = &UE->ul_harq_processes[pusch_pdu->pusch_data.harq_process_id];
   nr_ptrs_info_t ptrs_info;
-  unsigned int G[1] = {get_pusch_G(pusch_pdu, &ptrs_info)};
-  uint8_t ULSCH_ids[1] = {0};
+  unsigned int G = get_pusch_G(pusch_pdu, &ptrs_info);
 
   if (nr_ulsch_pre_encoding(harq_process_ul_ue, pusch_pdu->pusch_data.tb_size, pusch_pdu->nrOfLayers, pusch_pdu->ldpcBaseGraph)
       != 0) {
     LOG_E(PHY, "Error pre-encoding\n");
-    return;
+    return false;
   }
 
   rate_match_info_uci_t rm_info = {0};
   bool uci_present = (pusch_pdu->pusch_uci.harq_ack_bit_length != 0) || (pusch_pdu->pusch_uci.csi_payload.p1_bits != 0);
   if (uci_present) {
-    rm_info = calc_rate_match_info_uci(pusch_pdu, &ptrs_info, harq_process_ul_ue, &G[0]);
+    rm_info = calc_rate_match_info_uci(pusch_pdu, &ptrs_info, harq_process_ul_ue, &G);
     if (rm_info.E_uci_ACK > MAX_UCI_CODED_BITS || rm_info.E_uci_CSI1 > MAX_UCI_CODED_BITS
         || rm_info.E_uci_CSI2 > MAX_UCI_CODED_BITS) {
       LOG_E(PHY,
@@ -867,17 +873,46 @@ void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE, const uint32_t frame, const uint8_t 
             rm_info.E_uci_CSI1,
             rm_info.E_uci_CSI2,
             MAX_UCI_CODED_BITS);
-      return;
+      return false;
     }
   }
 
-  if (nr_ulsch_encoding(UE, &phy_data->ulsch, frame, slot, G, 1, ULSCH_ids) == -1)
-    return;
-
-  enc->G = G[0];
+  enc->G = G;
   enc->rm_info = rm_info;
   enc->uci = pusch_pdu->pusch_uci;
-  enc->valid = true;
+  enc->valid = true; // read after done
+  if (nr_ulsch_encoding(UE, encoding, pusch_pdu, frame, slot, G, done, done_arg) == 0)
+    return true;
+  enc->valid = false;
+  return false;
+}
+
+void nr_ue_ulsch_encode(PHY_VARS_NR_UE *UE,
+                        int frame,
+                        int slot,
+                        nr_phy_data_tx_t *phy_data,
+                        nr_ue_sch_encoding_t *encoding,
+                        void (*done)(void *done_arg),
+                        void *done_arg)
+{
+  if (!ulsch_encoding_start(UE, frame, slot, phy_data, encoding, done, done_arg) && done)
+    done(done_arg);
+}
+
+void nr_ue_ulsch_encode_final(PHY_VARS_NR_UE *UE,
+                              int frame,
+                              int slot,
+                              nr_phy_data_tx_t *phy_data,
+                              nr_ue_sch_encoding_t *encoding,
+                              void (*done)(void *done_arg),
+                              void *done_arg)
+{
+  const nr_ue_ulsch_encoded_t *enc = &phy_data->ulsch_encoded;
+  // encoded ahead by the PUSCH data step: valid if the UCI multiplexed since does not change the rate matching
+  if (!enc->valid || !same_uci_rate_matching(&enc->uci, &phy_data->ulsch.pusch_pdu.pusch_uci))
+    nr_ue_ulsch_encode(UE, frame, slot, phy_data, encoding, done, done_arg);
+  else if (done)
+    done(done_arg);
 }
 
 void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
@@ -967,10 +1002,7 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
 
   /////////////////////////ULSCH coding/////////////////////////
 
-  // encoded ahead by the PUSCH data step: valid if the UCI multiplexed since does not change the rate matching
   nr_ue_ulsch_encoded_t *enc = &phy_data->ulsch_encoded;
-  if (!enc->valid || !same_uci_rate_matching(&enc->uci, &pusch_pdu->pusch_uci))
-    nr_ue_ulsch_encode(UE, frame, slot, phy_data);
   const bool encoded = enc->valid;
   enc->valid = false; // consumed
   if (!encoded) {

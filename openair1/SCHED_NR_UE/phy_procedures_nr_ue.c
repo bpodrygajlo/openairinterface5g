@@ -52,7 +52,7 @@ static const unsigned int gain_table[31] = {100,  112,  126,  141,  158,  178,  
                                             359,  398,  447,  501,  562,  631,  708,  794,  891, 1000, 1122,
                                             1258, 1412, 1585, 1778, 1995, 2239, 2512, 2818, 3162};
 
-static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, c16_t **txData);
+static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_ue_prach_tx_t *tx, c16_t **txData);
 
 void nr_fill_rx_indication(fapi_nr_rx_indication_t *rx_ind,
                            uint8_t pdu_type,
@@ -394,7 +394,10 @@ bool phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, n
   }
 
   if (prach) {
-    nr_ue_prach_procedures(ue, proc, txp);
+    // For L839, the following slots are also filled in the first slot.
+    if (phy_data->prach)
+      nr_ue_prach_procedures(ue, proc, phy_data->prach, txp);
+    phy_data->prach = NULL;
     prach_var->tx_frame[slot_tx] = -1;
   }
 
@@ -1496,22 +1499,12 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 
 // TODO: Actuate the MAC-requested PRACH power after defining a calibrated dBm-to-waveform/radio mapping.
 // The preamble was prepared on the thread pool when the PDU arrived, slots ahead: put it in the TX buffer.
-static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, c16_t **txData)
+static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_ue_prach_tx_t *tx, c16_t **txData)
 {
   const int frame_tx = proc->frame_tx, nr_slot_tx = proc->nr_slot_tx;
-  NR_UE_PRACH *prach_var = ue->prach_vars[proc->gNB_id];
-  const fapi_nr_ul_config_prach_pdu *prach_pdu = &prach_var->prach_pdu;
-  // For L839, the following slots are also filled in the first slot.
-  if (prach_pdu->prach_slot != nr_slot_tx)
-    return;
-
   start_meas_nr_ue_phy(ue, PRACH_TX_STATS);
-  if (!nr_ue_prach_take(prach_var)) {
-    stop_meas_nr_ue_phy(ue, PRACH_TX_STATS);
-    return;
-  }
-  ue->tx_power_dBm[nr_slot_tx] = prach_pdu->prach_tx_power;
-  nr_prach_transmit(ue, &prach_var->wf, frame_tx, nr_slot_tx, txData);
+  ue->tx_power_dBm[nr_slot_tx] = tx->pdu.prach_tx_power;
+  nr_prach_transmit(ue, &tx->wf, frame_tx, nr_slot_tx, txData);
   stop_meas_nr_ue_phy(ue, PRACH_TX_STATS);
 
   LOG_D(PHY,
@@ -1520,8 +1513,9 @@ static void nr_ue_prach_procedures(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *
         ue->Mod_id,
         frame_tx,
         nr_slot_tx,
-        prach_pdu->ra_PreambleIndex,
+        tx->pdu.ra_PreambleIndex,
         ue->tx_power_dBm[nr_slot_tx],
         AMP,
-        dB_fixed(prach_var->wf.energy));
+        dB_fixed(tx->wf.energy));
+  nr_ue_prach_free_tx(tx);
 }

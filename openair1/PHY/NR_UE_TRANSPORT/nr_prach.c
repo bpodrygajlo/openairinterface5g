@@ -15,6 +15,8 @@
 #include "common/utils/LOG/log.h"
 #include "T.h"
 #include "executables/nr-uesoftmodem.h"
+#include "common/utils/threadPool/pthread_utils.h"
+#include "common/utils/utils.h"
 
 //#define NR_PRACH_DEBUG 1
 
@@ -393,57 +395,120 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
   return energy;
 }
 
-bool nr_ue_prach_take(NR_UE_PRACH *prach)
+void nr_ue_prach_init(NR_UE_PRACH *prach)
 {
-  if (!__atomic_exchange_n(&prach->job_pending, false, __ATOMIC_ACQ_REL))
-    return false;
-  join_task_ans(&prach->ready);
-  return true;
+  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
+    prach->tx_frame[s] = -1;
+  mutexinit(prach->mutex);
+  condinit(prach->idle);
 }
 
-static void nr_ue_prach_forget(NR_UE_PRACH *prach)
+static nr_ue_prach_tx_t *new_prach_tx(NR_UE_PRACH *prach)
 {
-  if (prach->ahead_pushed) {
-    join_task_ans(&prach->done);
-    prach->ahead_pushed = false;
-  }
+  mutexlock(prach->mutex);
+  nr_ue_prach_tx_t *tx = prach->spare;
+  prach->spare = NULL;
+  prach->num_tx++;
+  mutexunlock(prach->mutex);
+  return tx ? tx : calloc_or_fail(1, sizeof(*tx));
+}
+
+static void free_waveform(nr_ue_prach_tx_t *tx)
+{
+  if (!tx)
+    return;
+  free(tx->wf.bins);
+  free(tx->wf.body);
+  free(tx);
+}
+
+void nr_ue_prach_free_tx(nr_ue_prach_tx_t *tx)
+{
+  NR_UE_PRACH *prach = tx->ue->prach_vars[0];
+  mutexlock(prach->mutex);
+  nr_ue_prach_tx_t *old = prach->spare;
+  prach->spare = tx;
+  if (--prach->num_tx == 0)
+    condbroadcast(prach->idle);
+  mutexunlock(prach->mutex);
+  free_waveform(old);
+}
+
+nr_ue_prach_tx_t *nr_ue_prach_take(NR_UE_PRACH *prach)
+{
+  return __atomic_exchange_n(&prach->requested, NULL, __ATOMIC_ACQ_REL);
+}
+
+void nr_ue_prach_use(nr_ue_prach_tx_t *tx, void (*use)(nr_ue_prach_tx_t *tx, void *arg), void *arg)
+{
+  tx->use = use;
+  tx->arg = arg;
+  task_step_completed(&tx->ready);
+}
+
+static void drop_prach_tx(nr_ue_prach_tx_t *tx, void *arg)
+{
+  nr_ue_prach_free_tx(tx);
+}
+
+/// The PRACH requested is not sent anymore, unless its user has it already. Returns true if it had none.
+static bool nr_ue_prach_forget(NR_UE_PRACH *prach)
+{
   __atomic_store_n(&prach->ahead, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&prach->ahead_wanted, false, __ATOMIC_RELEASE);
+  // also the slots of a previous long PRACH that did not come: they would be taken for PRACH slots 1024 frames later
+  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
+    prach->tx_frame[s] = -1;
+  nr_ue_prach_tx_t *tx = nr_ue_prach_take(prach);
+  if (tx)
+    nr_ue_prach_use(tx, drop_prach_tx, NULL);
+  return tx != NULL;
 }
 
 void nr_ue_prach_reset(NR_UE_PRACH *prach)
 {
   nr_ue_prach_forget(prach);
-  nr_ue_prach_take(prach);
-  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
-    prach->tx_frame[s] = -1;
+  mutexlock(prach->mutex);
+  while (prach->num_tx > 0)
+    condwait(prach->idle, prach->mutex);
+  mutexunlock(prach->mutex);
+}
+
+void nr_ue_prach_free(NR_UE_PRACH *prach)
+{
+  nr_ue_prach_reset(prach);
+  free_waveform(prach->spare);
+  conddestroy(prach->idle);
+  mutexdestroy(prach->mutex);
+}
+
+static void nr_ue_prach_prepared(void *arg)
+{
+  nr_ue_prach_tx_t *tx = arg;
+  tx->use(tx, tx->arg);
 }
 
 static void nr_ue_prach_job(void *arg)
 {
-  PHY_VARS_NR_UE *ue = arg;
-  NR_UE_PRACH *prach = ue->prach_vars[0];
+  nr_ue_prach_tx_t *tx = arg;
+  PHY_VARS_NR_UE *ue = tx->ue;
   start_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
-  nr_prach_prepare(ue, &prach->prach_pdu, prach->frame, AMP, &prach->wf);
+  nr_prach_prepare(ue, &tx->pdu, tx->frame, AMP, &tx->wf);
   stop_meas_nr_ue_phy(ue, PRACH_GEN_STATS);
-  completed_task_ans(&prach->ready);
+  task_step_completed(&tx->ready);
 }
 
 void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_prach_pdu *pdu)
 {
   NR_UE_PRACH *prach = ue->prach_vars[0];
   const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
-  nr_ue_prach_forget(prach);
-  if (nr_ue_prach_take(prach))
+  if (nr_ue_prach_forget(prach))
     LOG_W(PHY,
           "PRACH of %d.%d not sent (its TX slot did not come), replaced by %d.%d\n",
           prach->frame,
           prach->prach_pdu.prach_slot,
           frame,
           pdu->prach_slot);
-  // also the slots of a previous long PRACH that did not come: they would be taken for PRACH slots 1024 frames later
-  for (int s = 0; s < NR_MAX_SLOTS_PER_FRAME; s++)
-    prach->tx_frame[s] = -1;
   prach->prach_pdu = *pdu;
   prach->frame = frame;
   const int prach_slots = pdu->prach_format < 4 ? get_long_prach_dur(pdu->prach_format, fp->numerology_index) : 1;
@@ -451,9 +516,13 @@ void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_
     const int slot = pdu->prach_slot + s;
     prach->tx_frame[slot % fp->slots_per_frame] = (frame + slot / fp->slots_per_frame) % MAX_FRAME_NUMBER;
   }
-  init_task_ans(&prach->ready, 1);
-  __atomic_store_n(&prach->job_pending, true, __ATOMIC_RELEASE);
-  pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = nr_ue_prach_job, .args = ue});
+  nr_ue_prach_tx_t *tx = new_prach_tx(prach);
+  tx->ue = ue;
+  tx->pdu = *pdu;
+  tx->frame = frame;
+  task_step_init(&tx->ready, 2, nr_ue_prach_prepared, tx);
+  __atomic_store_n(&prach->requested, tx, __ATOMIC_RELEASE);
+  pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = nr_ue_prach_job, .args = tx});
   // the TX slots send it unless the RX thread sends it ahead before scheduling the first of them
   if (pdu->send_ahead && !ue->fd_ifdevice && ue->sl_mode != SL_MODE2_SUPPORTED)
     __atomic_store_n(&prach->ahead_wanted, true, __ATOMIC_RELEASE);

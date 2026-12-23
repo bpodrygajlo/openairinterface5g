@@ -845,6 +845,7 @@ int main(int argc, char *argv[])
   time_stats_t pipeline_stats = {0};
 
   nr_phy_data_tx_t phy_data = {0};
+  nr_ue_sch_encoding_t encoding = {0};
 
   uint32_t errors_decoding = 0;
 
@@ -1320,7 +1321,7 @@ int main(int argc, char *argv[])
             nfapi_nr_ue_pusch_pdu_t *pdu = &phy_data.ulsch.pusch_pdu;
             const nfapi_nr_ue_pusch_uci_t uci = pdu->pusch_uci;
             pdu->pusch_uci = (nfapi_nr_ue_pusch_uci_t){0};
-            nr_ue_ulsch_encode(UE, frame, slot, &phy_data);
+            nr_ue_ulsch_encode(UE, frame, slot, &phy_data, &encoding, NULL, NULL);
             pdu->pusch_uci = uci;
           }
 
@@ -1330,6 +1331,7 @@ int main(int argc, char *argv[])
           c16_t *tx[UE->frame_parms.nb_antennas_tx];
           for (int i = 0; i < UE->frame_parms.nb_antennas_tx; i++)
             tx[i] = UE->common_vars.txData[i] + slot_start;
+          nr_ue_ulsch_encode_final(UE, frame, slot, &phy_data, &encoding, NULL, NULL);
           phy_procedures_nrUE_TX(UE, &UE_proc, &phy_data, tx);
 
           if (n_trials == 1) {
@@ -1777,6 +1779,7 @@ int main(int argc, char *argv[])
 
   term_nr_ue_transport(UE);
   free_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
+  nr_ue_sch_encoding_free(&encoding);
   term_nr_ue_signal(UE);
 
   free(nrPHY_vars_UE_g[0][0]);

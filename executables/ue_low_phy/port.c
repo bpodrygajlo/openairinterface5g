@@ -420,6 +420,14 @@ static bool wait_for_room(ue_low_phy_client_t *c, uint64_t abs_slot)
   return room > 0;
 }
 
+bool ue_low_phy_client_has_room(ue_low_phy_client_t *c, uint64_t abs_slot)
+{
+  ue_low_phy_monitor_lock(&c->mem->monitor);
+  const int room = room_for(c, abs_slot);
+  ue_low_phy_monitor_unlock(&c->mem->monitor);
+  return room != 0;
+}
+
 void ue_low_phy_client_drop_through(ue_low_phy_client_t *c, uint64_t last_slot)
 {
   ue_low_phy_monitor_lock(&c->mem->monitor);
