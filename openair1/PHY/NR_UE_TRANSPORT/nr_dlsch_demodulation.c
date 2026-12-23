@@ -805,7 +805,10 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
       }
     }
     // Output shift: half channel energy (log2|h|^2/2) + MRC antenna gain.
-    // Single-layer adds +1 guard bit (raw peak); multi-layer uses median so no guard needed.
+    // Single-layer adds +1 guard bit (raw peak). 2-layer MMSE takes the median level, which leaves
+    // the peaks of a frequency-selective channel out: it adds the guard bit too, else they saturate
+    // the compensation once the input is strong. More layers keep the median: nr_dlsch_mmse loses
+    // precision with one bit less.
     // 2-layer ML / L-best: the input level is capped (nr_2layer_log2_maxh) so a hot input cannot
     // overflow the quadratic metrics, and the offset is mod-order-dependent (nr_ml_llr_maxh_off) so
     // the near-ML LLRs don't saturate at low mod orders. The linear MMSE (nr_dlsch_mmse) normalizes
@@ -813,7 +816,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     if (nl == 1)
       *log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(nbRx >> 1);
     else if (!do_ml)
-      *log2_maxh = (log2_approx(avgs) >> 1) + log2_approx(nbRx >> 1);
+      *log2_maxh = (log2_approx(avgs) >> 1) + (nl == 2) + log2_approx(nbRx >> 1);
     else
       *log2_maxh = nr_2layer_log2_maxh(avgs, dlsch->cw_info.qamModOrder, false) + nr_ml_llr_maxh_off(dlsch->cw_info.qamModOrder, lbest_gate) + log2_approx(nbRx >> 1);
     LOG_D(PHY, "[DLSCH] AbsSubframe %d.%d log2_maxh = %d (%d)\n", frame % 1024, nr_slot_rx, *log2_maxh, avgs);
