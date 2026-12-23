@@ -259,59 +259,34 @@ void nr_sl_rf_card_config_freq(PHY_VARS_NR_UE *ue,
                                openair0_config_t *openair0_cfg,
                                int freq_offset);
 
-/** \brief This function is the top-level entry point to PDSCH demodulation, after frequency-domain transformation and channel
-   estimation.  It performs
-    - RB extraction (signal and channel estimates)
-    - channel compensation (matched filtering)
-    - RE extraction (pilot, PBCH, synch. signals)
-    - antenna combining (MRC, Alamouti, cycling)
-    - LLR computation
-    This function supports TM1, 2, 3, 5, and 6.
-    @param ue Pointer to PHY variables
-    @param proc
-    @prama dlsch
-    @param symbol Symbol on which to act (within sub-frame)
-    @param first_symbol_flag set to 1 on first DLSCH symbol
-    @param harq_pid
-    @param pdsch_est_size
-    @param dl_ch_estimates
-    @param llr
-    @param rxdataF
-    @param llr_offset
-    @param log2_maxhrx_size_symbol
-    @param rx_size_symbol
-    @param nbRx
-    @param rxdataF_comp
-    @param ptrs_phase_per_slot
-    @param ptrs_re_per_slot
-*/
-uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
-                     const UE_nr_rxtx_proc_t *proc,
-                     NR_UE_DLSCH_t *dlsch,
-                     const freq_alloc_bitmap_t *freq_alloc,
-                     fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
-                     NR_DL_UE_HARQ_t *dlsch_harq,
-                     unsigned char symbol,
-                     bool first_symbol_flag,
-                     unsigned char harq_pid,
-                     uint32_t pdsch_est_size,
-                     int32_t dl_ch_estimates[][pdsch_est_size],
-                     int16_t *llr,
-                     c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
-                     int32_t *log2_maxh,
-                     uint32_t pdsch_buf_size_max,
-                     int nbRx,
-                     int max_layers,
-                     c16_t rxdataF_comp[][pdsch_buf_size_max],
-                     c16_t dl_ch_mag[][pdsch_buf_size_max],
-                     c16_t dl_ch_magb[][pdsch_buf_size_max],
-                     c16_t dl_ch_magr[][pdsch_buf_size_max],
-                     c16_t ptrs_phase,
-                     uint ptrs_re_per_symbol,
-                     uint32_t nvar,
-                     pdsch_scope_req_t *scope_req,
-                     c16_t rho_dl[][pdsch_buf_size_max],
-                     uint16_t ptrs_symb_pos);
+/// REs with PDSCH data in a symbol, per layer
+uint32_t nr_pdsch_symbol_num_re(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                                const freq_alloc_bitmap_t *freq_alloc,
+                                int symbol,
+                                uint32_t ptrs_re_per_symbol);
+
+/// LLRs of a PDSCH symbol with nb_re_pdsch data REs. The first one, with first_symbol_flag, computes log2_maxh that the
+/// others use, they can then be processed in parallel. scope_req is only written if it asks for a copy.
+void nr_rx_pdsch(PHY_VARS_NR_UE *ue,
+                 const UE_nr_rxtx_proc_t *proc,
+                 const NR_UE_DLSCH_t *dlsch,
+                 const freq_alloc_bitmap_t *freq_alloc,
+                 fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                 int symbol,
+                 uint32_t nb_re_pdsch,
+                 bool first_symbol_flag,
+                 uint32_t pdsch_est_size,
+                 int32_t dl_ch_estimates[][pdsch_est_size],
+                 int16_t *llr,
+                 c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
+                 int32_t *log2_maxh,
+                 uint32_t pdsch_buf_size_max,
+                 int nbRx,
+                 int max_layers,
+                 c16_t ptrs_phase,
+                 uint32_t nvar,
+                 pdsch_scope_req_t *scope_req,
+                 bool is_ptrs);
 
 int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData);
 /// Build the preamble of prach_pdu for its first slot (prach_pdu->prach_slot of frame) into wf. Does not use the TX buffer.

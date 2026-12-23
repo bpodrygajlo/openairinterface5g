@@ -386,16 +386,43 @@ typedef struct nr_ue_slsch_decoding_s {
   uint8_t *c;
 } nr_ue_slsch_decoding_t;
 
+/// Reception of a DL slot, in steps: front end, channel estimation, PDSCH symbols. The last task of a step starts the next one.
+typedef struct {
+  parallel_step_t step;
+  struct PHY_VARS_NR_UE_s *ue;
+  const UE_nr_rxtx_proc_t *proc;
+  struct nr_phy_data_s *phy_data;
+  job_t *job;
+  /// front end
+  int num_fep_symbols;
+  uint8_t fep_symbols[NR_SYMBOLS_PER_SLOT];
+  /// PDSCH. false: only the reference signals of the slot
+  bool pdsch;
+  freq_alloc_bitmap_t freq_alloc;
+  /// channel estimation. The first item does the reference signals of the slot, if any
+  bool ref_signals;
+  int num_dmrs_symbols;
+  uint8_t dmrs_symbols[NR_SYMBOLS_PER_SLOT];
+  uint32_t nvar_items[NR_SYMBOLS_PER_SLOT * NR_MAX_NB_LAYERS];
+  uint32_t nvar;
+  time_single_t meas;
+  /// symbols with data
+  int num_symbols;
+  struct {
+    uint8_t symbol;
+    bool ptrs;
+    uint32_t nb_re;
+    uint32_t llr_offset;
+    c16_t cpe;
+  } symbols[NR_SYMBOLS_PER_SLOT];
+  int32_t log2_maxh;
+} nr_ue_pdsch_rx_t;
+
 /// Buffers of a DL slot in flight
 typedef struct pdsch_scratch_s {
   NR_DL_UE_HARQ_t common_harq; // One single-layer SI, paging or RAR reception at a time per scratch
-  // 1-symbol-wide: channel compensation writes into these and LLR+demapping consumes
-  // them within the same nr_rx_pdsch() call, so no per-symbol slot-wide storage is kept.
-  c16_t *rxdataF_comp; // [max_layers][pdsch_buf_size_max]
-  c16_t *dl_ch_mag; // [max_layers][pdsch_buf_size_max]
-  c16_t *dl_ch_magb; // [max_layers][pdsch_buf_size_max]
-  c16_t *dl_ch_magr; // [max_layers][pdsch_buf_size_max]
-  c16_t *rho_dl; // [max_layers*max_layers][pdsch_buf_size_max], allocated when more than one layer is possible
+  c16_t *rxdataF; // [nb_antennas_rx][samples_per_slot_wCP]
+  nr_ue_pdsch_rx_t rx;
   int32_t *pdsch_dl_ch_estimates; // [nb_antennas_rx*NR_MAX_NB_LAYERS][pdsch_est_size]
   int16_t *llr[2]; // [2 codewords][llr_buf_max]
 #ifdef LDPC_CUDA

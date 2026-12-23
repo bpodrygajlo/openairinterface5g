@@ -29,6 +29,7 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_AGC                    "Rx Gain control used for UE\n"
 #define CONFIG_HLP_NUM_DL_ACTORS \
   "Number of DL slots processed in parallel in the thread pool. Set to 0 to process each DL slot inline\n"
+#define CONFIG_HLP_RE_PER_TASK "Number of REs (times layers) processed per thread pool task, 0: 4096 with AVX512, else 2048\n"
 #define CONFIG_HLP_ACTOR_AFFINITY "Core of the SYNC actor (initial synchronization); omit for no affinity\n"
 #define  CONFIG_HLP_DISABLE_BLIND_SEARCH   "Disable blind search for UE searches by neighboring cells\n"
 #define CONFIG_HLP_UE_START_SPACING \
@@ -83,6 +84,7 @@ extern uint16_t ue_id_g;
   {"cont-fo-comp",                 CONFIG_HLP_CONT_FO_COMP,    0,               .iptr=&(nrUE_params.cont_fo_comp),           .defintval=0,      TYPE_INT,      0}, \
   {"agc",                          CONFIG_HLP_AGC,             PARAMFLAG_BOOL,  .iptr=&(nrUE_params.agc),                    .defintval=0,      TYPE_INT,      0}, \
   {"num-dl-actors",                CONFIG_HLP_NUM_DL_ACTORS,   0,               .iptr=&nrUE_params.num_dl_actors,            .defintval=4,      TYPE_INT,      0}, \
+  {"re-per-task",                  CONFIG_HLP_RE_PER_TASK,     0,               .iptr=&nrUE_params.re_per_task,              .defintval=0,      TYPE_INT,      0}, \
   {"actor-affinity",               CONFIG_HLP_ACTOR_AFFINITY,  0,               .strptr=&nrUE_params.actor_affinity,         .defstrval=NULL,   TYPE_STRING,   0}, \
   {"disable-blind-search",         CONFIG_HLP_DISABLE_BLIND_SEARCH, PARAMFLAG_BOOL, .iptr=&nrUE_params.disable_blind_search, .defintval=0,      TYPE_INT,      0}, \
   {"ue-capability-rx2tx",          CONFIG_HLP_RX2TX,           0,               .iptr=&nrUE_params.ue_capability_rx2tx,      .defintval=3,      TYPE_INT,      0}, \
@@ -131,6 +133,7 @@ typedef struct {
   int vcdflag;
   int tx_max_power;
   int num_dl_actors;
+  int re_per_task;
   /* Core of the SYNC actor (see --actor-affinity). NULL means leave it unpinned. */
   char *actor_affinity;
   int disable_blind_search;
