@@ -131,7 +131,7 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
                              const int res_idx,
                              const int trs_sym0);
 
-void trs_freq_correction(PHY_VARS_NR_UE *ue, int cfo);
+void trs_freq_correction(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, int cfo);
 
 void nr_sl_print_phy_stats(PHY_VARS_NR_UE *ue, int frame_rx, int nr_slot_rx, bool *stats_printed);
 int psbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
