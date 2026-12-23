@@ -85,27 +85,47 @@ void free_gNB_dlsch(NR_gNB_DLSCH_t *dlsch, uint16_t N_RB, const NR_DL_FRAME_PARM
 /// LLR storage including short HARQ-ACK overlap and alignment, before PTRS removal.
 int nr_get_pusch_llr_size(const nfapi_nr_pusch_pdu_t *p);
 
-/** \brief This function is the top-level entry point to PUSCH demodulation, after frequency-domain transformation and channel estimation.  It performs
-    - RB extraction (signal and channel estimates)
-    - channel compensation (matched filtering)
-    - RE extraction (dmrs)
-    - antenna combining (MRC, Alamouti, cycling)
-    - LLR computation
-    This function supports TM1, 2, 3, 5, and 6.
-    @param ue Pointer to PHY variables
-    @param pusch_vars ULSCH PUSCH data
-    @param rel15_ul FAPI message to process
-    @param unav_res unav_res result
-    @param frame Frame number
-    @param slot Slot number
-*/
-int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
-                         NR_gNB_PUSCH **pusch_vars,
-                         const nfapi_nr_pusch_pdu_t **rel15_ul,
-                         uint32_t **ret_unav_res,
-                         uint8_t group_size,
-                         uint32_t frame,
-                         uint8_t slot);
+/// RX streams of a PUSCH, see ulsch_power in NR_gNB_PUSCH
+#define NR_MAX_PUSCH_STREAMS 8
+
+typedef struct {
+  time_single_t total;
+  time_single_t channel_estimation;
+  time_single_t antenna_processing;
+  time_single_t init;
+  time_single_t extraction;
+  time_single_t symbol_processing;
+} nr_pusch_rx_meas_t;
+
+/// PUSCH reception, from the frequency domain signal to the LLRs, of a group of UEs on the same RBs: channel estimation,
+/// compensation, LLR computation, unscrambling and UCI demultiplexing
+typedef struct nr_pusch_rx_s nr_pusch_rx_t;
+nr_pusch_rx_t *new_nr_pusch_rx(int num);
+nr_pusch_rx_t *nr_pusch_rx_at(nr_pusch_rx_t *rx, int idx);
+
+/// Returns the size of the memory needed by nr_rx_pusch_group_start(). The PUSCH and PDUs are used until its end.
+size_t nr_rx_pusch_group_init(nr_pusch_rx_t *rx,
+                              PHY_VARS_gNB *gNB,
+                              NR_gNB_PUSCH **pusch_vars,
+                              const nfapi_nr_pusch_pdu_t **rel15_ul,
+                              uint32_t **ret_unav_res,
+                              int group_size,
+                              int frame,
+                              int slot);
+/// REs times layers of the group
+int nr_rx_pusch_group_num_re(const nr_pusch_rx_t *rx);
+/// Does not wait: done is called at the end, by the last task, possibly before this returns. mem (64 bytes aligned) and
+/// n0_subband_power ([RX antenna][PRB]) are used until then; llrs as long as the pointers in the PUSCH. tpool NULL: all
+/// in the calling thread.
+void nr_rx_pusch_group_start(nr_pusch_rx_t *rx,
+                             tpool_t *tpool,
+                             void *mem,
+                             int16_t *llrs,
+                             int llr_size,
+                             const unsigned int *n0_subband_power,
+                             void (*done)(void *done_arg),
+                             void *done_arg);
+const nr_pusch_rx_meas_t *nr_pusch_rx_get_meas(const nr_pusch_rx_t *rx);
 
 /*!
 \brief This function implements the idft transform precoding in PUSCH

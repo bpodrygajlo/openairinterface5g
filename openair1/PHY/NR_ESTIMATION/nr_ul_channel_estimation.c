@@ -38,7 +38,6 @@ typedef struct puschAntennaProc_s {
   unsigned short bwp_start_subcarrier;
   int aarx;
   uint16_t ant_port_start;
-  int numAntennas;
   const nfapi_nr_pusch_pdu_t *pusch_pdu;
   int *max_ch;
   c16_t *pilot;
@@ -49,21 +48,18 @@ typedef struct puschAntennaProc_s {
   c16_t **ul_ch_estimates;
   NR_DL_FRAME_PARMS *frame_parms;
   c16_t **rxdataF;
-  task_ans_t *ans;
   scopeData_t *scope;
   c16_t *pusch_ch_est_dmrs_pos_slot_mem;
   int dmrs_symbol_start_idx;
 } puschAntennaProc_t;
 
-static void nr_pusch_antenna_processing(void *arg)
+static void nr_pusch_antenna_processing(const puschAntennaProc_t *rdata)
 {
-  puschAntennaProc_t *rdata = (puschAntennaProc_t *)arg;
   unsigned char Ns = rdata->Ns;
   int nl = rdata->nl;
   unsigned short p = rdata->p;
   unsigned char symbol = rdata->symbol;
-  int aarx = rdata->aarx;
-  int numAntennas = rdata->numAntennas;
+  const int antenna = rdata->aarx;
   unsigned short bwp_start_subcarrier = rdata->bwp_start_subcarrier;
   const nfapi_nr_pusch_pdu_t *pusch_pdu = rdata->pusch_pdu;
   int *max_ch = rdata->max_ch;
@@ -83,233 +79,213 @@ static void nr_pusch_antenna_processing(void *arg)
   const int nb_rb_pusch = pusch_pdu->rb_size;
   const int aa_start = rdata->ant_port_start;
   const uint8_t num_sp_streams = rdata->pusch_pdu->param_v4.numSpatialStreamIndices;
-  for (int antenna = aarx; antenna < aarx + numAntennas; antenna++) {
-    c16_t ul_ls_est[symbolSize] __attribute__((aligned(32)));
-    memset(ul_ls_est, 0, sizeof(c16_t) * symbolSize);
-    c16_t *rxdataF = (c16_t *)&rdata->rxdataF[aa_start + antenna][symbol_offset + slot_offset];
-    c16_t *ul_ch = ul_ch_estimates[nl * num_sp_streams + antenna];
-    memset(ul_ch, 0, sizeof(*ul_ch) * symbolSize);
+  c16_t ul_ls_est[symbolSize] __attribute__((aligned(32)));
+  memset(ul_ls_est, 0, sizeof(c16_t) * symbolSize);
+  c16_t *rxdataF = (c16_t *)&rdata->rxdataF[aa_start + antenna][symbol_offset + slot_offset];
+  c16_t *ul_ch = ul_ch_estimates[nl * num_sp_streams + antenna];
+  memset(ul_ch, 0, sizeof(*ul_ch) * symbolSize);
 
-    LOG_D(PHY,
-          "symbol_offset %d, slot_offset %d, OFDM size %d, Ns = %d, k0 = %d, symbol %d\n",
-          symbol_offset,
-          slot_offset,
-          symbolSize,
-          Ns,
-          k0,
-          symbol);
+  LOG_D(PHY,
+        "symbol_offset %d, slot_offset %d, OFDM size %d, Ns = %d, k0 = %d, symbol %d\n",
+        symbol_offset,
+        slot_offset,
+        symbolSize,
+        Ns,
+        k0,
+        symbol);
 
 #ifdef DEBUG_PUSCH
-    LOG_I(PHY, "symbol_offset %d, delta %d\n", symbol_offset, delta);
-    LOG_I(PHY, "ch est pilot, N_RB_UL %d\n", frame_parms->N_RB_UL);
-    LOG_I(PHY,
-          "bwp_start_subcarrier %d, k0 %d, first_carrier %d, nb_rb_pusch %d\n",
-          bwp_start_subcarrier,
-          k0,
-          frame_parms->first_carrier_offset,
-          nb_rb_pusch);
-    LOG_I(PHY, "ul_ch addr %p \n", ul_ch);
+  LOG_I(PHY, "symbol_offset %d, delta %d\n", symbol_offset, delta);
+  LOG_I(PHY, "ch est pilot, N_RB_UL %d\n", frame_parms->N_RB_UL);
+  LOG_I(PHY,
+        "bwp_start_subcarrier %d, k0 %d, first_carrier %d, nb_rb_pusch %d\n",
+        bwp_start_subcarrier,
+        k0,
+        frame_parms->first_carrier_offset,
+        nb_rb_pusch);
+  LOG_I(PHY, "ul_ch addr %p \n", ul_ch);
 #endif
 
-    if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1 && chest_freq == 0) {
-      c16_t *pil = pilot;
-      int re_offset = k0;
-      LOG_D(PHY, "PUSCH estimation DMRS type 1, Freq-domain interpolation");
-      int pilot_cnt = 0;
+  if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1 && chest_freq == 0) {
+    c16_t *pil = pilot;
+    int re_offset = k0;
+    LOG_D(PHY, "PUSCH estimation DMRS type 1, Freq-domain interpolation");
+    int pilot_cnt = 0;
 #if T_TRACER
-      int ch_est_cnt = 0; // To trace channel coefficients
+    int ch_est_cnt = 0; // To trace channel coefficients
 #endif
 
-      for (int n = 0; n < 3 * nb_rb_pusch; n++) {
-        // LS estimation
-        c32_t ch = {0};
+    for (int n = 0; n < 3 * nb_rb_pusch; n++) {
+      // LS estimation
+      c32_t ch = {0};
 
-        for (int k_line = 0; k_line <= 1; k_line++) {
-          re_offset = (k0 + (n << 2) + (k_line << 1) + delta);
-          ch = c32x16maddShift(*pil, rxdataF[re_offset], ch, 16);
-          pil++;
-        }
+      for (int k_line = 0; k_line <= 1; k_line++) {
+        re_offset = (k0 + (n << 2) + (k_line << 1) + delta);
+        ch = c32x16maddShift(*pil, rxdataF[re_offset], ch, 16);
+        pil++;
+      }
 
-        c16_t ch16 = {.r = (int16_t)ch.r, .i = (int16_t)ch.i};
-        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
-        for (int k = pilot_cnt << 1; k < (pilot_cnt << 1) + 4; k++) {
-          ul_ls_est[k] = ch16;
-        }
+      c16_t ch16 = {.r = (int16_t)ch.r, .i = (int16_t)ch.i};
+      *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
+      for (int k = pilot_cnt << 1; k < (pilot_cnt << 1) + 4; k++) {
+        ul_ls_est[k] = ch16;
+      }
 //------------------Write channel parameters to Memory  for data recording ------------------//
 #if T_TRACER
-        if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_POS) && nl == 0) {
-          // Trace channel coefficients
-          c16_t *pusch_ch_est_dmrs_pos_slot_mem = rdata->pusch_ch_est_dmrs_pos_slot_mem;
-          int dmrs_symbol_start_idx = rdata->dmrs_symbol_start_idx;
-          pusch_ch_est_dmrs_pos_slot_mem[dmrs_symbol_start_idx + delta + ch_est_cnt] = ch16; // 0, 2, 4, 6, 8, location of REs
-          pusch_ch_est_dmrs_pos_slot_mem[dmrs_symbol_start_idx + delta + ch_est_cnt + 2] = ch16; // 0, 2, 4, 6, 8, location of REs
-        }
-        ch_est_cnt += 4;
+      if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_POS) && nl == 0) {
+        // Trace channel coefficients
+        c16_t *pusch_ch_est_dmrs_pos_slot_mem = rdata->pusch_ch_est_dmrs_pos_slot_mem;
+        int dmrs_symbol_start_idx = rdata->dmrs_symbol_start_idx;
+        pusch_ch_est_dmrs_pos_slot_mem[dmrs_symbol_start_idx + delta + ch_est_cnt] = ch16; // 0, 2, 4, 6, 8, location of REs
+        pusch_ch_est_dmrs_pos_slot_mem[dmrs_symbol_start_idx + delta + ch_est_cnt + 2] = ch16; // 0, 2, 4, 6, 8, location of REs
+      }
+      ch_est_cnt += 4;
 #endif
-        pilot_cnt += 2;
-      }
-      c16_t ch_estimates_time[frame_parms->ofdm_symbol_size] __attribute__((aligned(32)));
-      nr_est_delay(frame_parms->ofdm_symbol_size, ul_ls_est, ch_estimates_time, delay);
-      if (rdata->scope && antenna == 0) {
-        metadata mt = {.slot = -1, .frame = -1};
-        scopeData_t *tmp = rdata->scope;
-        tmp->copyData(tmp, gNBulDelay, ch_estimates_time, sizeof(c16_t), 1, frame_parms->ofdm_symbol_size, 0, &mt);
-      }
-      int delay_idx = get_delay_idx(delay->est_delay, MAX_DELAY_COMP);
-      c16_t *ul_delay_table = frame_parms->delay_table[delay_idx];
-
-#ifdef DEBUG_PUSCH
-      printf("Estimated delay = %i\n", delay->est_delay >> 1);
-#endif
-
-      pilot_cnt = 0;
-      for (int n = 0; n < 3 * nb_rb_pusch; n++) {
-        // Channel interpolation
-        for (int k_line = 0; k_line <= 1; k_line++) {
-          // Apply delay
-          int k = pilot_cnt << 1;
-          c16_t ch16 = c16mulShift(ul_ls_est[k], ul_delay_table[k], 8);
-
-#ifdef DEBUG_PUSCH
-          re_offset = (k0 + (n << 2) + (k_line << 1)) % symbolSize;
-          c16_t *rxF = &rxdataF[re_offset];
-          printf("pilot %4d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d)\n",
-                 pilot_cnt,
-                 pil->r,
-                 pil->i,
-                 rxF->r,
-                 rxF->i,
-                 ch.r,
-                 ch.i);
-#endif
-
-          if (pilot_cnt == 0) {
-            c16multaddVectRealComplex(filt16_ul_p0, &ch16, ul_ch, 16);
-          } else if (pilot_cnt == 1 || pilot_cnt == 2) {
-            c16multaddVectRealComplex(filt16_ul_p1p2, &ch16, ul_ch, 16);
-          } else if (pilot_cnt == (6 * nb_rb_pusch - 1)) {
-            c16multaddVectRealComplex(filt16_ul_last, &ch16, ul_ch, 16);
-          } else {
-            c16multaddVectRealComplex(filt16_ul_middle, &ch16, ul_ch, 16);
-            if (pilot_cnt % 2 == 0) {
-              ul_ch += 4;
-            }
-          }
-
-          pilot_cnt++;
-        }
-      }
-
-      // Revert delay
-      pilot_cnt = 0;
-      ul_ch = ul_ch_estimates[nl * num_sp_streams + antenna];
-      int inv_delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
-      c16_t *ul_inv_delay_table = frame_parms->delay_table[inv_delay_idx];
-      for (int n = 0; n < 3 * nb_rb_pusch; n++) {
-        for (int k_line = 0; k_line <= 1; k_line++) {
-          int k = pilot_cnt << 1;
-          ul_ch[k] = c16mulShift(ul_ch[k], ul_inv_delay_table[k], 8);
-          ul_ch[k + 1] = c16mulShift(ul_ch[k + 1], ul_inv_delay_table[k + 1], 8);
-          noise_amp2 += c16amp2(c16sub(ul_ls_est[k], ul_ch[k]));
-          noise_amp2 += c16amp2(c16sub(ul_ls_est[k + 1], ul_ch[k + 1]));
-
-#ifdef DEBUG_PUSCH
-          re_offset = (k0 + (n << 2) + (k_line << 1)) % symbolSize;
-          printf("ch -> (%4d,%4d), ch_inter -> (%4d,%4d)\n", ul_ls_est[k].r, ul_ls_est[k].i, ul_ch[k].r, ul_ch[k].i);
-#endif
-          pilot_cnt++;
-          nest_count += 2;
-        }
-      }
-
-      // Align the channel estimates for the delta shift
-      if (delta != 0) {
-        c16_t *ul_ch_base = ul_ch_estimates[nl * num_sp_streams + antenna];
-        memmove(&ul_ch_base[delta], ul_ch_base, (nb_rb_pusch * 12 - delta) * sizeof(c16_t));
-        for (int d = 0; d < delta; d++)
-          ul_ch_base[d] = ul_ch_base[delta];
-      }
-
-    } else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type2
-               && chest_freq == 0) { // pusch_dmrs_type2  |p_r,p_l,d,d,d,d,p_r,p_l,d,d,d,d|
-      LOG_D(PHY, "PUSCH estimation DMRS type 2, Freq-domain interpolation\n");
-      c16_t *pil = pilot;
-      c16_t *rx = &rxdataF[delta];
-      for (int n = 0; n < nb_rb_pusch * NR_NB_SC_PER_RB; n += 6) {
-        c16_t ch0 = c16mulShift(*pil, rx[(k0 + n) % symbolSize], 15);
-        pil++;
-        c16_t ch1 = c16mulShift(*pil, rx[(k0 + n + 1) % symbolSize], 15);
-        pil++;
-        c16_t ch = c16addShift(ch0, ch1, 1);
-        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
-        multadd_real_four_symbols_vector_complex_scalar(filt8_rep4, ch, &ul_ls_est[n]);
-        ul_ls_est[n + 4] = ch;
-        ul_ls_est[n + 5] = ch;
-        noise_amp2 += c16amp2(c16sub(ch0, ch));
-        nest_count += 1;
-      }
-
-      // Delay compensation
-      c16_t ch_estimates_time[frame_parms->ofdm_symbol_size] __attribute__((aligned(32)));
-      nr_est_delay(frame_parms->ofdm_symbol_size, ul_ls_est, ch_estimates_time, delay);
-      if (rdata->scope && antenna == 0) {
-        metadata mt = {.slot = -1, .frame = -1};
-        scopeData_t *tmp = rdata->scope;
-        tmp->copyData(tmp, gNBulDelay, ch_estimates_time, sizeof(c16_t), 1, frame_parms->ofdm_symbol_size, 0, &mt);
-      }
-      int delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
-      c16_t *ul_delay_table = frame_parms->delay_table[delay_idx];
-      for (int n = 0; n < nb_rb_pusch * NR_NB_SC_PER_RB; n++) {
-        ul_ch[n] = c16mulShift(ul_ls_est[n], ul_delay_table[n % 6], 8);
-      }
-
+      pilot_cnt += 2;
     }
-    // this is case without frequency-domain linear interpolation, just take average of LS channel estimates of 6 DMRS REs and use a
-    // common value for the whole PRB
-    else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1) {
-      LOG_D(PHY, "PUSCH estimation DMRS type 1, no Freq-domain interpolation\n");
-      c16_t *rxF = &rxdataF[delta];
-      int pil_offset = 0;
-      int re_offset = k0;
-      c16_t ch;
+    c16_t ch_estimates_time[frame_parms->ofdm_symbol_size] __attribute__((aligned(32)));
+    nr_est_delay(frame_parms->ofdm_symbol_size, ul_ls_est, ch_estimates_time, delay);
+    if (rdata->scope && antenna == 0) {
+      metadata mt = {.slot = -1, .frame = -1};
+      scopeData_t *tmp = rdata->scope;
+      tmp->copyData(tmp, gNBulDelay, ch_estimates_time, sizeof(c16_t), 1, frame_parms->ofdm_symbol_size, 0, &mt);
+    }
+    int delay_idx = get_delay_idx(delay->est_delay, MAX_DELAY_COMP);
+    c16_t *ul_delay_table = frame_parms->delay_table[delay_idx];
 
-      // First PRB
-      ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
-
-#if NO_INTERP
-      for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
-        *ul_ch = ch;
-#else
-      c16multaddVectRealComplex(filt8_avlip0, &ch, ul_ch, 8);
-      ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip1, &ch, ul_ch, 8);
-      ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip2, &ch, ul_ch, 8);
-      ul_ch -= 12;
+#ifdef DEBUG_PUSCH
+    printf("Estimated delay = %i\n", delay->est_delay >> 1);
 #endif
 
-      for (int pilot_cnt = 6; pilot_cnt < 6 * (nb_rb_pusch - 1); pilot_cnt += 6) {
-        ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
-        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
+    pilot_cnt = 0;
+    for (int n = 0; n < 3 * nb_rb_pusch; n++) {
+      // Channel interpolation
+      for (int k_line = 0; k_line <= 1; k_line++) {
+        // Apply delay
+        int k = pilot_cnt << 1;
+        c16_t ch16 = c16mulShift(ul_ls_est[k], ul_delay_table[k], 8);
 
-#if NO_INTERP
-        for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
-          *ul_ch = ch;
-#else
-        ul_ch[3].r += (ch.r * 1365) >> 15; // 1/12*16384
-        ul_ch[3].i += (ch.i * 1365) >> 15; // 1/12*16384
-
-        ul_ch += 4;
-        c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
-        ul_ch += 8;
-        c16multaddVectRealComplex(filt8_avlip4, &ch, ul_ch, 8);
-        ul_ch += 8;
-        c16multaddVectRealComplex(filt8_avlip5, &ch, ul_ch, 8);
-        ul_ch -= 8;
+#ifdef DEBUG_PUSCH
+        re_offset = (k0 + (n << 2) + (k_line << 1)) % symbolSize;
+        c16_t *rxF = &rxdataF[re_offset];
+        printf("pilot %4d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d)\n",
+               pilot_cnt,
+               pil->r,
+               pil->i,
+               rxF->r,
+               rxF->i,
+               ch.r,
+               ch.i);
 #endif
+
+        if (pilot_cnt == 0) {
+          c16multaddVectRealComplex(filt16_ul_p0, &ch16, ul_ch, 16);
+        } else if (pilot_cnt == 1 || pilot_cnt == 2) {
+          c16multaddVectRealComplex(filt16_ul_p1p2, &ch16, ul_ch, 16);
+        } else if (pilot_cnt == (6 * nb_rb_pusch - 1)) {
+          c16multaddVectRealComplex(filt16_ul_last, &ch16, ul_ch, 16);
+        } else {
+          c16multaddVectRealComplex(filt16_ul_middle, &ch16, ul_ch, 16);
+          if (pilot_cnt % 2 == 0) {
+            ul_ch += 4;
+          }
+        }
+
+        pilot_cnt++;
       }
-      // Last PRB
+    }
+
+    // Revert delay
+    pilot_cnt = 0;
+    ul_ch = ul_ch_estimates[nl * num_sp_streams + antenna];
+    int inv_delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
+    c16_t *ul_inv_delay_table = frame_parms->delay_table[inv_delay_idx];
+    for (int n = 0; n < 3 * nb_rb_pusch; n++) {
+      for (int k_line = 0; k_line <= 1; k_line++) {
+        int k = pilot_cnt << 1;
+        ul_ch[k] = c16mulShift(ul_ch[k], ul_inv_delay_table[k], 8);
+        ul_ch[k + 1] = c16mulShift(ul_ch[k + 1], ul_inv_delay_table[k + 1], 8);
+        noise_amp2 += c16amp2(c16sub(ul_ls_est[k], ul_ch[k]));
+        noise_amp2 += c16amp2(c16sub(ul_ls_est[k + 1], ul_ch[k + 1]));
+
+#ifdef DEBUG_PUSCH
+        re_offset = (k0 + (n << 2) + (k_line << 1)) % symbolSize;
+        printf("ch -> (%4d,%4d), ch_inter -> (%4d,%4d)\n", ul_ls_est[k].r, ul_ls_est[k].i, ul_ch[k].r, ul_ch[k].i);
+#endif
+        pilot_cnt++;
+        nest_count += 2;
+      }
+    }
+
+    // Align the channel estimates for the delta shift
+    if (delta != 0) {
+      c16_t *ul_ch_base = ul_ch_estimates[nl * num_sp_streams + antenna];
+      memmove(&ul_ch_base[delta], ul_ch_base, (nb_rb_pusch * 12 - delta) * sizeof(c16_t));
+      for (int d = 0; d < delta; d++)
+        ul_ch_base[d] = ul_ch_base[delta];
+    }
+
+  } else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type2
+             && chest_freq == 0) { // pusch_dmrs_type2  |p_r,p_l,d,d,d,d,p_r,p_l,d,d,d,d|
+    LOG_D(PHY, "PUSCH estimation DMRS type 2, Freq-domain interpolation\n");
+    c16_t *pil = pilot;
+    c16_t *rx = &rxdataF[delta];
+    for (int n = 0; n < nb_rb_pusch * NR_NB_SC_PER_RB; n += 6) {
+      c16_t ch0 = c16mulShift(*pil, rx[(k0 + n) % symbolSize], 15);
+      pil++;
+      c16_t ch1 = c16mulShift(*pil, rx[(k0 + n + 1) % symbolSize], 15);
+      pil++;
+      c16_t ch = c16addShift(ch0, ch1, 1);
+      *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
+      multadd_real_four_symbols_vector_complex_scalar(filt8_rep4, ch, &ul_ls_est[n]);
+      ul_ls_est[n + 4] = ch;
+      ul_ls_est[n + 5] = ch;
+      noise_amp2 += c16amp2(c16sub(ch0, ch));
+      nest_count += 1;
+    }
+
+    // Delay compensation
+    c16_t ch_estimates_time[frame_parms->ofdm_symbol_size] __attribute__((aligned(32)));
+    nr_est_delay(frame_parms->ofdm_symbol_size, ul_ls_est, ch_estimates_time, delay);
+    if (rdata->scope && antenna == 0) {
+      metadata mt = {.slot = -1, .frame = -1};
+      scopeData_t *tmp = rdata->scope;
+      tmp->copyData(tmp, gNBulDelay, ch_estimates_time, sizeof(c16_t), 1, frame_parms->ofdm_symbol_size, 0, &mt);
+    }
+    int delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
+    c16_t *ul_delay_table = frame_parms->delay_table[delay_idx];
+    for (int n = 0; n < nb_rb_pusch * NR_NB_SC_PER_RB; n++) {
+      ul_ch[n] = c16mulShift(ul_ls_est[n], ul_delay_table[n % 6], 8);
+    }
+
+  }
+  // this is case without frequency-domain linear interpolation, just take average of LS channel estimates of 6 DMRS REs and use a
+  // common value for the whole PRB
+  else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1) {
+    LOG_D(PHY, "PUSCH estimation DMRS type 1, no Freq-domain interpolation\n");
+    c16_t *rxF = &rxdataF[delta];
+    int pil_offset = 0;
+    int re_offset = k0;
+    c16_t ch;
+
+    // First PRB
+    ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
+
+#if NO_INTERP
+    for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
+      *ul_ch = ch;
+#else
+    c16multaddVectRealComplex(filt8_avlip0, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip1, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip2, &ch, ul_ch, 8);
+    ul_ch -= 12;
+#endif
+
+    for (int pilot_cnt = 6; pilot_cnt < 6 * (nb_rb_pusch - 1); pilot_cnt += 6) {
       ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
+      *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
 
 #if NO_INTERP
       for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
@@ -321,77 +297,61 @@ static void nr_pusch_antenna_processing(void *arg)
       ul_ch += 4;
       c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
       ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip6, &ch, ul_ch, 8);
-#endif
-    } else { // this is case without frequency-domain linear interpolation, just take average of LS channel estimates of 4 DMRS REs
-             // and use a common value for the whole PRB
-      LOG_D(PHY, "PUSCH estimation DMRS type 2, no Freq-domain interpolation");
-      c16_t *pil = pilot;
-      int re_offset = (k0 + delta) % symbolSize;
-      c32_t ch0 = {0};
-      // First PRB
-      ch0 = c32x16mulShift(*pil, rxdataF[re_offset], 15);
-      pil++;
-      re_offset = (re_offset + 1) % symbolSize;
-      ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-      pil++;
-      re_offset = (re_offset + 5) % symbolSize;
-      ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-      re_offset = (re_offset + 1) % symbolSize;
-      ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-      pil++;
-      re_offset = (re_offset + 5) % symbolSize;
-
-      c16_t ch = c16x32div(ch0, 4);
-#if NO_INTERP
-      for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
-        *ul_ch = ch;
-#else
-      c16multaddVectRealComplex(filt8_avlip0, &ch, ul_ch, 8);
+      c16multaddVectRealComplex(filt8_avlip4, &ch, ul_ch, 8);
       ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip1, &ch, ul_ch, 8);
-      ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip2, &ch, ul_ch, 8);
-      ul_ch -= 12;
+      c16multaddVectRealComplex(filt8_avlip5, &ch, ul_ch, 8);
+      ul_ch -= 8;
 #endif
-
-      for (int pilot_cnt = 4; pilot_cnt < 4 * (nb_rb_pusch - 1); pilot_cnt += 4) {
-        c32_t ch0;
-        ch0 = c32x16mulShift(*pil, rxdataF[re_offset], 15);
-        pil++;
-        re_offset = (re_offset + 1) % symbolSize;
-
-        ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-        pil++;
-        re_offset = (re_offset + 5) % symbolSize;
-
-        ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-        pil++;
-        re_offset = (re_offset + 1) % symbolSize;
-
-        ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
-        pil++;
-        re_offset = (re_offset + 5) % symbolSize;
-
-        ch = c16x32div(ch0, 4);
-        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
+    }
+    // Last PRB
+    ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
 
 #if NO_INTERP
-        for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
-          *ul_ch = ch;
+    for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
+      *ul_ch = ch;
 #else
-        ul_ch[3] = c16maddShift(ch, (c16_t){1365, 1365}, (c16_t){0, 0}, 15); // 1365 = 1/12*16384 (full range is +/- 32768)
-        ul_ch += 4;
-        c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
-        ul_ch += 8;
-        c16multaddVectRealComplex(filt8_avlip4, &ch, ul_ch, 8);
-        ul_ch += 8;
-        c16multaddVectRealComplex(filt8_avlip5, &ch, ul_ch, 8);
-        ul_ch -= 8;
-#endif
-      }
+    ul_ch[3].r += (ch.r * 1365) >> 15; // 1/12*16384
+    ul_ch[3].i += (ch.i * 1365) >> 15; // 1/12*16384
 
-      // Last PRB
+    ul_ch += 4;
+    c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip6, &ch, ul_ch, 8);
+#endif
+  } else { // this is case without frequency-domain linear interpolation, just take average of LS channel estimates of 4 DMRS REs
+           // and use a common value for the whole PRB
+    LOG_D(PHY, "PUSCH estimation DMRS type 2, no Freq-domain interpolation");
+    c16_t *pil = pilot;
+    int re_offset = (k0 + delta) % symbolSize;
+    c32_t ch0 = {0};
+    // First PRB
+    ch0 = c32x16mulShift(*pil, rxdataF[re_offset], 15);
+    pil++;
+    re_offset = (re_offset + 1) % symbolSize;
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    pil++;
+    re_offset = (re_offset + 5) % symbolSize;
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    re_offset = (re_offset + 1) % symbolSize;
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    pil++;
+    re_offset = (re_offset + 5) % symbolSize;
+
+    c16_t ch = c16x32div(ch0, 4);
+#if NO_INTERP
+    for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
+      *ul_ch = ch;
+#else
+    c16multaddVectRealComplex(filt8_avlip0, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip1, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip2, &ch, ul_ch, 8);
+    ul_ch -= 12;
+#endif
+
+    for (int pilot_cnt = 4; pilot_cnt < 4 * (nb_rb_pusch - 1); pilot_cnt += 4) {
+      c32_t ch0;
       ch0 = c32x16mulShift(*pil, rxdataF[re_offset], 15);
       pil++;
       re_offset = (re_offset + 1) % symbolSize;
@@ -409,6 +369,8 @@ static void nr_pusch_antenna_processing(void *arg)
       re_offset = (re_offset + 5) % symbolSize;
 
       ch = c16x32div(ch0, 4);
+      *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
+
 #if NO_INTERP
       for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
         *ul_ch = ch;
@@ -417,64 +379,86 @@ static void nr_pusch_antenna_processing(void *arg)
       ul_ch += 4;
       c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
       ul_ch += 8;
-      c16multaddVectRealComplex(filt8_avlip6, &ch, ul_ch, 8);
+      c16multaddVectRealComplex(filt8_avlip4, &ch, ul_ch, 8);
+      ul_ch += 8;
+      c16multaddVectRealComplex(filt8_avlip5, &ch, ul_ch, 8);
+      ul_ch -= 8;
 #endif
     }
+
+    // Last PRB
+    ch0 = c32x16mulShift(*pil, rxdataF[re_offset], 15);
+    pil++;
+    re_offset = (re_offset + 1) % symbolSize;
+
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    pil++;
+    re_offset = (re_offset + 5) % symbolSize;
+
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    pil++;
+    re_offset = (re_offset + 1) % symbolSize;
+
+    ch0 = c32x16maddShift(*pil, rxdataF[re_offset], ch0, 15);
+    pil++;
+    re_offset = (re_offset + 5) % symbolSize;
+
+    ch = c16x32div(ch0, 4);
+#if NO_INTERP
+    for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
+      *ul_ch = ch;
+#else
+    ul_ch[3] = c16maddShift(ch, (c16_t){1365, 1365}, (c16_t){0, 0}, 15); // 1365 = 1/12*16384 (full range is +/- 32768)
+    ul_ch += 4;
+    c16multaddVectRealComplex(filt8_avlip3, &ch, ul_ch, 8);
+    ul_ch += 8;
+    c16multaddVectRealComplex(filt8_avlip6, &ch, ul_ch, 8);
+#endif
+  }
 
 #ifdef DEBUG_PUSCH
-    ul_ch = ul_ch_estimates[nl * num_sp_streams + aarx];
-    for (int idxP = 0; idxP < ceil((float)nb_rb_pusch * 12 / 8); idxP++) {
-      for (int idxI = 0; idxI < 8; idxI++) {
-        printf("%d\t%d\t", ul_ch[idxP * 8 + idxI].r, ul_ch[idxP * 8 + idxI].i);
-      }
-      printf("%d\n", idxP);
+  ul_ch = ul_ch_estimates[nl * num_sp_streams + aarx];
+  for (int idxP = 0; idxP < ceil((float)nb_rb_pusch * 12 / 8); idxP++) {
+    for (int idxI = 0; idxI < 8; idxI++) {
+      printf("%d\t%d\t", ul_ch[idxP * 8 + idxI].r, ul_ch[idxP * 8 + idxI].i);
     }
-#endif
-    // update the values inside the arrays
-    *(rdata->noise_amp2) = noise_amp2;
-    *(rdata->nest_count) = nest_count;
+    printf("%d\n", idxP);
   }
-  completed_task_ans(rdata->ans);
+#endif
+  // update the values inside the arrays
+  *(rdata->noise_amp2) = noise_amp2;
+  *(rdata->nest_count) = nest_count;
 }
 
-int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
-                                unsigned char Ns,
-                                int nl,
-                                unsigned short p,
-                                uint8_t lp,
-                                unsigned char symbol,
-                                NR_gNB_PUSCH *pusch_vars,
-                                c16_t **ul_ch_estimates,
-                                uint16_t ant_port_start,
-                                unsigned short bwp_start_subcarrier,
-                                const nfapi_nr_pusch_pdu_t *pusch_pdu,
-                                int *max_ch,
-                                uint32_t *nvar,
-                                c16_t *pusch_dmrs_slot_mem,
-                                c16_t *pusch_ch_est_dmrs_pos_slot_mem)
+// slot grid of the data recording: one symbol after the other
+static int pusch_dmrs_trace_offset(const nfapi_nr_pusch_pdu_t *pdu, int symbol, int layer)
 {
-  c16_t pilot[3280] __attribute__((aligned(32)));
+  return (symbol * pdu->nrOfLayers + layer) * pdu->rb_size * NR_NB_SC_PER_RB;
+}
 
-#ifdef DEBUG_CH
-  FILE *debug_ch_est;
-  debug_ch_est = fopen("debug_ch_est.txt", "w");
-#endif
-
+void nr_pusch_chest_pilots(void *arg, int item)
+{
+  nr_pusch_chest_t *c = arg;
+  const int d = item / c->num_layers; // DMRS symbol
+  const int nl = item % c->num_layers;
+  const int symbol = c->dmrs_symbol[d];
+  const nfapi_nr_pusch_pdu_t *pusch_pdu = c->pdu;
+  c16_t *pilot = c->pilots[item];
   const int nb_rb_pusch = pusch_pdu->rb_size;
 
   //------------------generate DMRS------------------//
-  NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
+  NR_DL_FRAME_PARMS *fp = &c->gNB->frame_parms;
   if (pusch_pdu->transform_precoding == transformPrecoder_disabled) {
     // Note: pilot returned by the following function is already the complex conjugate of the transmitted DMRS
     const uint32_t *gold =
-        nr_gold_pusch(fp->N_RB_UL, fp->symbols_per_slot, pusch_pdu->ul_dmrs_scrambling_id, pusch_pdu->scid, Ns, symbol);
+        nr_gold_pusch(fp->N_RB_UL, fp->symbols_per_slot, pusch_pdu->ul_dmrs_scrambling_id, pusch_pdu->scid, c->slot, symbol);
     float beta_dmrs_pusch = get_beta_dmrs(pusch_pdu->num_dmrs_cdm_grps_no_data, pusch_pdu->dmrs_config_type == pusch_dmrs_type2);
     int16_t dmrs_scaling = (1 / beta_dmrs_pusch) * (1 << 14);
     nr_pusch_dmrs_rx(fp->Ncp,
                      gold,
                      pilot,
-                     (1000 + p),
-                     lp % 2,
+                     1000 + c->port[nl],
+                     d % 2,
                      nb_rb_pusch,
                      (pusch_pdu->bwp_start + pusch_pdu->rb_start) * NR_NB_SC_PER_RB,
                      pusch_pdu->dmrs_config_type,
@@ -507,9 +491,10 @@ int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
 #endif
 
   //------------------Write DMRS to Memory for Data Recording ------------------//
-  int dmrs_symbol_start_idx = symbol * pusch_pdu->nrOfLayers * nb_rb_pusch * NR_NB_SC_PER_RB + nl * nb_rb_pusch * NR_NB_SC_PER_RB;
 #if T_TRACER
   if (T_ACTIVE(T_GNB_PHY_UL_FD_DMRS) && nl == 0) {
+    const int dmrs_symbol_start_idx = pusch_dmrs_trace_offset(pusch_pdu, symbol, nl);
+    c16_t *pusch_dmrs_slot_mem = c->dmrs_trace;
     // used by T-Tracer to trace DMRS slot grid
     int dmrs_delta = 0; // intialize it to zero currently, derive it later from above functions
     for (int i = 0; i < (6 * nb_rb_pusch); i++) {
@@ -520,89 +505,69 @@ int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
   }
 #endif
 
-  int nest_count = 0;
-  uint64_t noise_amp2 = 0;
-  delay_t *delay = &pusch_vars->delay;
-  memset(delay, 0, sizeof(*delay));
+}
 
-  int nb_antennas_rx = pusch_pdu->param_v4.numSpatialStreamIndices;
-  delay_t delay_arr[nb_antennas_rx];
-  uint64_t noise_amp2_arr[nb_antennas_rx];
-  int max_ch_arr[nb_antennas_rx];
-  int nest_count_arr[nb_antennas_rx];
+void nr_pusch_chest_antenna(void *arg, int item)
+{
+  nr_pusch_chest_t *c = arg;
+  PHY_VARS_gNB *gNB = c->gNB;
+  const int antenna = item % c->num_streams;
+  const int pilot_idx = item / c->num_streams;
+  const int d = pilot_idx / c->num_layers; // DMRS symbol
+  const int nl = pilot_idx % c->num_layers;
+  const int symbol = c->dmrs_symbol[d];
+  c16_t *ch_row[c->num_layers * c->num_streams];
+  for (int i = 0; i < c->num_layers * c->num_streams; i++)
+    ch_row[i] = c->ul_ch_estimates[i] + d * gNB->frame_parms.ofdm_symbol_size;
 
-  for (int i = 0; i < nb_antennas_rx; ++i) {
-    max_ch_arr[i] = *max_ch;
-    nest_count_arr[i] = nest_count;
-    noise_amp2_arr[i] = noise_amp2;
-    delay_arr[i] = *delay;
-  }
+  nr_pusch_chest_result_t *res = &c->results[item];
+  *res = (nr_pusch_chest_result_t){0};
+  const puschAntennaProc_t rdata = {.Ns = c->slot,
+                                    .nl = nl,
+                                    .p = c->port[nl],
+                                    .symbol = symbol,
+                                    .bwp_start_subcarrier = (c->pdu->rb_start + c->pdu->bwp_start) * NR_NB_SC_PER_RB,
+                                    .aarx = antenna,
+                                    .ant_port_start = c->ant_port_start,
+                                    .pusch_pdu = c->pdu,
+                                    .max_ch = &res->max_ch,
+                                    .pilot = c->pilots[pilot_idx],
+                                    .nest_count = &res->nest_count,
+                                    .noise_amp2 = &res->noise_amp2,
+                                    .delay = &res->delay,
+                                    .chest_freq = gNB->chest_freq,
+                                    .ul_ch_estimates = ch_row,
+                                    .frame_parms = &gNB->frame_parms,
+                                    .rxdataF = gNB->common_vars.rxdataF,
+                                    .scope = gNB->scopeData,
+                                    .pusch_ch_est_dmrs_pos_slot_mem = c->ch_est_trace,
+                                    .dmrs_symbol_start_idx = pusch_dmrs_trace_offset(c->pdu, symbol, nl)};
+  nr_pusch_antenna_processing(&rdata);
+}
 
-  notifiedFIFO_t respPuschAarx;
-  initNotifiedFIFO(&respPuschAarx);
-  start_meas(&gNB->pusch_channel_estimation_antenna_processing_stats);
-  int numAntennas = gNB->dmrs_num_antennas_per_thread;
-  int num_jobs = CEILIDIV(nb_antennas_rx, numAntennas);
-  puschAntennaProc_t rdatas[num_jobs];
-  memset(rdatas, 0, sizeof(rdatas));
-  task_ans_t ans;
-  init_task_ans(&ans, num_jobs);
-  for (int job_id = 0; job_id < num_jobs; job_id++) {
-    puschAntennaProc_t *rdata = &rdatas[job_id];
-    task_t task = {.func = nr_pusch_antenna_processing, .args = rdata};
-
-    // Local init in the current loop
-    rdata->Ns = Ns;
-    rdata->nl = nl;
-    rdata->p = p;
-    rdata->symbol = symbol;
-    rdata->aarx = job_id * numAntennas;
-    rdata->numAntennas = numAntennas;
-    rdata->bwp_start_subcarrier = bwp_start_subcarrier;
-    rdata->pusch_pdu = pusch_pdu;
-    rdata->max_ch = &max_ch_arr[rdata->aarx];
-    rdata->pilot = pilot;
-    rdata->nest_count = &nest_count_arr[rdata->aarx];
-    rdata->noise_amp2 = &noise_amp2_arr[rdata->aarx];
-    rdata->delay = &delay_arr[rdata->aarx];
-    rdata->ant_port_start = ant_port_start;
-    rdata->frame_parms = fp;
-    rdata->ul_ch_estimates = ul_ch_estimates;
-    rdata->chest_freq = gNB->chest_freq;
-    rdata->rxdataF = gNB->common_vars.rxdataF;
-    rdata->scope = gNB->scopeData;
-    rdata->ans = &ans;
-    rdata->pusch_ch_est_dmrs_pos_slot_mem = pusch_ch_est_dmrs_pos_slot_mem;
-    rdata->dmrs_symbol_start_idx = dmrs_symbol_start_idx;
-    // Call the nr_pusch_antenna_processing function. The last job runs on this thread,
-    // which would otherwise just block in join_task_ans() below.
-    pushTpool_batch(&gNB->threadPool, task, job_id == num_jobs - 1);
-  } // Antenna Loop
-
-  join_task_ans(&ans);
-
-  stop_meas(&gNB->pusch_channel_estimation_antenna_processing_stats);
-  for (int aarx = 0; aarx < nb_antennas_rx; aarx++) {
-    *max_ch = max(*max_ch, max_ch_arr[aarx]);
-    noise_amp2 += noise_amp2_arr[aarx];
-    nest_count += nest_count_arr[aarx];
-  }
-  // get the maximum delay
-  for (int aarx = 0; aarx < nb_antennas_rx; aarx++) {
-    if (delay_arr[aarx].valid && delay_arr[aarx].delay_max_val > delay->delay_max_val) {
-      *delay = delay_arr[aarx];
+void nr_pusch_chest_end(const nr_pusch_chest_t *c, int *max_ch, uint32_t *nvar, delay_t *delay)
+{
+  *max_ch = 0;
+  *nvar = 0;
+  const nr_pusch_chest_result_t *res = c->results;
+  const int num_pilots = c->num_dmrs * c->num_layers;
+  for (int i = 0; i < num_pilots; i++) {
+    uint64_t noise_amp2 = 0;
+    int nest_count = 0;
+    // of the last DMRS symbol and layer, from the antenna with the highest peak
+    *delay = (delay_t){0};
+    for (int a = 0; a < c->num_streams; a++, res++) {
+      *max_ch = max(*max_ch, res->max_ch);
+      noise_amp2 += res->noise_amp2;
+      nest_count += res->nest_count;
+      if (res->delay.valid && res->delay.delay_max_val > delay->delay_max_val)
+        *delay = res->delay;
     }
+    if (nest_count > 0)
+      *nvar += (uint32_t)(noise_amp2 / nest_count);
   }
-
-#ifdef DEBUG_CH
-  fclose(debug_ch_est);
-#endif
-
-  if (nvar && nest_count > 0) {
-    *nvar = (uint32_t)(noise_amp2 / nest_count);
-  }
-
-  return 0;
+  if (num_pilots > 0)
+    *nvar /= num_pilots;
 }
 
 uint8_t get_srs_fd_cdm(const uint8_t N_ap, const uint8_t K_TC, uint8_t cyclic_shift)

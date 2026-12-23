@@ -576,109 +576,6 @@ void phy_procedures_gNB_TX_start(PHY_VARS_gNB *gNB,
   }
 }
 
-static int nr_ulsch_procedures(PHY_VARS_gNB *gNB,
-                               int frame_rx,
-                               int slot_rx,
-                               int *ulsch_to_decode,
-                               int nb_pusch,
-                               nfapi_nr_rx_data_indication_t *rx_ind,
-                               nfapi_nr_crc_indication_t *crc_ind)
-{
-  DevAssert(nb_pusch > 0);
-  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
-
-  //----------------------------------------------------------
-  //--------------------- ULSCH decoding ---------------------
-  //----------------------------------------------------------
-
-  int ret_nr_ulsch_decoding = nr_ulsch_decoding(gNB, frame_parms, frame_rx, slot_rx, ulsch_to_decode, nb_pusch);
-
-  // CRC check per uplink shared channel
-  for (int pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
-    uint8_t ULSCH_id = ulsch_to_decode[pusch_id];
-    NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
-    NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ULSCH_id];
-    NR_UL_gNB_HARQ_t *ulsch_harq = ulsch->harq_process;
-    NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
-    const nfapi_nr_pusch_pdu_t *pusch_pdu = &ulsch_harq->ulsch_pdu;
-    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
-      continue;
-
-    bool crc_valid = false;
-    // if all segments are done
-    if (ulsch_harq->processedSegments == ulsch_harq->C) {
-      if (ulsch_harq->C > 1) {
-        int tbs = pusch_pdu->pusch_data.tb_size;
-        crc_valid = check_crc(ulsch_harq->b, lenWithCrc(1, tbs << 3), crcType(1, tbs << 3));
-      } else {
-        // When the number of code blocks is 1 (C = 1) and ulsch_harq->processedSegments = 1, we can assume a good TB because of the
-        // CRC check made by the LDPC for early termination, so, no need to perform CRC check twice for a single code block
-        crc_valid = true;
-      }
-    }
-#if T_TRACER
-    {
-      // capture Rx Payload via T-Tracer for both CRC valid and invalid cases
-      NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
-      int dmrs_port = get_dmrs_port(0, pusch_pdu->dmrs_ports);
-      int number_dmrs_symbols = 0;
-      for (int l = pusch_pdu->start_symbol_index; l < pusch_pdu->start_symbol_index + pusch_pdu->nr_of_symbols; l++)
-        number_dmrs_symbols += ((pusch_pdu->ul_dmrs_symb_pos) >> l) & 0x01;
-
-      log_ul_payload_rx_bits(ulsch->frame, ulsch->slot, frame_parms, pusch_pdu,
-                             number_dmrs_symbols, dmrs_port,
-                             (const uint8_t *)ulsch_harq->b,
-                             pusch_pdu->pusch_data.tb_size);
-    }
-#endif
-
-    nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
-    nfapi_nr_rx_data_pdu_t *pdu = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
-    if (crc_valid && !check_abort(&ulsch_harq->abort_decode) && !pusch->DTX) {
-      LOG_D(NR_PHY,
-            "[gNB %d] ULSCH %d: Setting ACK for SFN/SF %d.%d (rnti %x, pid %d, ndi %d, status %d, round %d, TBS %d, Max interation "
-            "(all seg) %d)\n",
-            gNB->Mod_id,
-            ULSCH_id,
-            ulsch->frame,
-            ulsch->slot,
-            ulsch->rnti,
-            ulsch->harq_pid,
-            pusch_pdu->pusch_data.new_data_indicator,
-            ulsch->active,
-            ulsch_harq->round,
-            pusch_pdu->pusch_data.tb_size,
-            ulsch->max_ldpc_iterations);
-      nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch, pusch_pdu, stats, ulsch->harq_process->b, 0, crc, pdu);
-      LOG_D(PHY, "ULSCH received ok \n");
-      ulsch->active = false;
-      ulsch_harq->round = 0;
-      ulsch->last_iteration_cnt = ulsch->max_ldpc_iterations - 1; // Setting to max_ldpc_iterations - 1 is sufficient given that this variable is only used for checking for failure
-    } else {
-      LOG_D(PHY,
-            "[gNB %d] ULSCH: Setting NAK for SFN/SF %d/%d (pid %d, ndi %d, status %d, round %d, RV %d, prb_start %d, prb_size %d, "
-            "TBS %d)\n",
-            gNB->Mod_id,
-            ulsch->frame,
-            ulsch->slot,
-            ulsch->harq_pid,
-            pusch_pdu->pusch_data.new_data_indicator,
-            ulsch->active,
-            ulsch_harq->round,
-            ulsch_harq->ulsch_pdu.pusch_data.rv_index,
-            ulsch_harq->ulsch_pdu.rb_start,
-            ulsch_harq->ulsch_pdu.rb_size,
-            pusch_pdu->pusch_data.tb_size);
-      nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch, pusch_pdu, stats, NULL, 0, crc, pdu);
-      gNBdumpScopeData(gNB, ulsch->slot, ulsch->frame, "ULSCH_NACK");
-      LOG_D(PHY, "ULSCH %d in error\n",ULSCH_id);
-      ulsch->last_iteration_cnt = ulsch->max_ldpc_iterations; // Setting to max_ldpc_iterations is sufficient given that this variable is only used for checking for failure
-    }
-  }
-
-  return ret_nr_ulsch_decoding;
-}
-
 static void nr_fill_indication(const PHY_VARS_gNB *gNB,
                                int frame,
                                int slot_rx,
@@ -1246,17 +1143,13 @@ static void handle_pucch(PHY_VARS_gNB *gNB, c16_t **rxdataF, const NR_gNB_PUCCH_
       uci->pdu_size = sizeof(nfapi_nr_uci_pucch_pdu_format_0_1_t);
       nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_pdu_format0 = &uci->pucch_pdu_format_0_1;
       uci_pdu_format0->handle = 0;
-      start_meas(&gNB->pucch01_proc_rx);
       nr_decode_pucch0(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format0, pucch_pdu);
-      stop_meas(&gNB->pucch01_proc_rx);
       break;
     case 1:
       uci->pdu_type = NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE;
       uci->pdu_size = sizeof(nfapi_nr_uci_pucch_pdu_format_0_1_t);
       nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_pdu_format1 = &uci->pucch_pdu_format_0_1;
-      start_meas(&gNB->pucch01_proc_rx);
       nr_decode_pucch1(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format1, pucch_pdu);
-      stop_meas(&gNB->pucch01_proc_rx);
       break;
     case 2:
       uci->pdu_type = NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE;
@@ -1264,17 +1157,13 @@ static void handle_pucch(PHY_VARS_gNB *gNB, c16_t **rxdataF, const NR_gNB_PUCCH_
       nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_pdu_format2 = &uci->pucch_pdu_format_2_3_4;
       uci_pdu_format2->csi_part2.csi_part2_crc = 0;
       uci_pdu_format2->csi_part2.csi_part2_bit_len = 0;
-      start_meas(&gNB->pucch23_proc_rx);
       nr_decode_pucch2(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format2, pucch_pdu);
-      stop_meas(&gNB->pucch23_proc_rx);
       break;
     case 3:
       uci->pdu_type = NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE;
       uci->pdu_size = sizeof(nfapi_nr_uci_pucch_pdu_format_2_3_4_t);
       nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_pdu_format3 = &uci->pucch_pdu_format_2_3_4;
-      start_meas(&gNB->pucch23_proc_rx);
       nr_decode_pucch3(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format3, pucch_pdu);
-      stop_meas(&gNB->pucch23_proc_rx);
       break;
     default:
       AssertFatal(1 == 0, "Only PUCCH formats 0-3 are currently supported\n");
@@ -1318,27 +1207,7 @@ static void dump_pusch_rx_data(PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *pd
 }
 #endif
 
-static void handle_pusch_rx_group_trigger(PHY_VARS_gNB *gNB,
-                                          NR_gNB_PUSCH **pusch_vars_group,
-                                          const nfapi_nr_pusch_pdu_t **ulsch_pdu_group,
-                                          uint32_t **ret_unav_res_group,
-                                          int group_size,
-                                          uint32_t frame,
-                                          uint8_t slot)
-{
-#ifdef DEBUG_RXDATA
-  // Dumping only ue index 0 for now
-  int ue_idx = 0;
-  const nfapi_nr_pusch_pdu_t *pdu = ulsch_pdu_group[ue_idx];
-  dump_pusch_rx_data(gNB, pdu, slot, ue_idx);
-#endif
-
-  start_meas(&gNB->rx_pusch_stats);
-  nr_rx_pusch_group_tp(gNB, pusch_vars_group, ulsch_pdu_group, ret_unav_res_group, group_size, frame, slot);
-  stop_meas(&gNB->rx_pusch_stats);
-}
-
-static bool pusch_signal_detected(PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, NR_gNB_ULSCH_t *ulsch)
+static bool pusch_signal_detected(const PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, const NR_gNB_ULSCH_t *ulsch)
 {
   // No energy received in the allocation means no PUSCH, whatever the threshold: dB_fixed_x10(0) is 0, so with a threshold
   // <= 0 and no noise the comparison alone passes, and the all-zero LLRs decode to the all-zero codeword, whose CRC is valid.
@@ -1358,11 +1227,8 @@ static bool pusch_signal_detected(PHY_VARS_gNB *gNB, NR_gNB_PUSCH *pusch_vars, N
   if (detected) {
     pusch_vars->DTX = 0;
   } else {
-    NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
     pusch_vars->ulsch_power_tot = pusch_vars->ulsch_noise_power_tot;
     pusch_vars->DTX = 1;
-    if (stats)
-      stats->ulsch_stats.DTX++;
   }
 
   return detected;
@@ -1433,7 +1299,8 @@ static int find_nr_ulsch_idx(PHY_VARS_gNB *gNB, uint16_t rnti, int pid)
   for (int i = 0; i < gNB->max_nb_pusch; i++) {
     const NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[i];
     AssertFatal(ulsch, "gNB->ulsch[%d] is null\n", i);
-    if (!ulsch->active) {
+    // released at the end of the reception of another slot
+    if (!__atomic_load_n(&ulsch->active, __ATOMIC_ACQUIRE)) {
       if (first_free_index == -1)
         first_free_index = i;
     } else {
@@ -1488,46 +1355,182 @@ static NR_MU_MIMO_job_groups_t group_pusch_jobs(PHY_VARS_gNB *gNB, NR_gNB_PUSCH_
   return groups;
 }
 
-int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
-                                 int frame_rx,
-                                 int slot_rx,
-                                 nfapi_nr_uci_indication_t *uci_ind,
-                                 nfapi_nr_crc_indication_t *crc_ind,
-                                 nfapi_nr_rx_data_indication_t *rx_ind,
-                                 nfapi_nr_srs_indication_t *srs_ind,
-                                 nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext)
-{
-  /* those variables to log T_GNB_PHY_PUCCH_PUSCH_IQ only when we try to decode */
-  int pusch_DTX = 0;
+#define NR_MAX_UL_CONTROL_ITEMS (MAX_NUM_NR_UCI_PDUS + 1)
 
+struct nr_ul_slot_s {
+  PHY_VARS_gNB *gNB;
+  int frame;
+  int slot;
+  nr_slot_type_t slot_type;
+  nfapi_nr_uci_indication_t *uci_ind;
+  nfapi_nr_crc_indication_t *crc_ind;
+  nfapi_nr_rx_data_indication_t *rx_ind;
+  nfapi_nr_srs_indication_t *srs_ind;
+  nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext;
+  void (*done)(void *done_arg);
+  void *done_arg;
+
+  // of the step in progress
+  parallel_step_t step;
+  task_step_t decoding;
+
+  int n_pucch;
+  int n_srs;
+  int n_pusch;
+  NR_gNB_PUCCH_job_t pucch[MAX_NUM_NR_UCI_PDUS];
+  NR_gNB_SRS_job_t srs[MAX_NUM_NR_SRS_PDUS];
+  NR_gNB_PUSCH_job_t pusch[MAX_UL_PDUS_PER_SLOT];
+
+  /// noise of this slot: the measurement of the next slot can run during the PUSCH reception
+  scratch_buf_t n0_subband_power;
+  NR_MU_MIMO_job_groups_t groups;
+  /// one per group in use
+  nr_pusch_rx_t *group_rx;
+  void *group_mem[MAX_UL_PDUS_PER_SLOT];
+  int16_t *group_llrs[MAX_UL_PDUS_PER_SLOT];
+  int group_llr_size[MAX_UL_PDUS_PER_SLOT];
+  /// groups received by one task each, then those split in tasks, one after the other
+  int small_groups[MAX_UL_PDUS_PER_SLOT];
+  int large_groups[MAX_UL_PDUS_PER_SLOT];
+  int num_small;
+  int num_large;
+  int next_large;
+
+  /// received without DTX
+  int num_to_decode;
+  int to_decode[MAX_UL_PDUS_PER_SLOT];
+  struct {
+    bool new_tx;
+    bool ack;
+  } tb[MAX_UL_PDUS_PER_SLOT];
+  int num_dtx;
+  int dtx[MAX_UL_PDUS_PER_SLOT];
+  nr_ulsch_decoding_t ulsch_decoding;
+  nr_pusch_buffers_t *buffers;
+
+  time_single_t meas_total;
+  time_single_t meas_decoding;
+  time_single_t meas_control[NR_MAX_UL_CONTROL_ITEMS];
+};
+
+nr_ul_slot_t *new_nr_ul_slot(void)
+{
+  nr_ul_slot_t *ul = calloc_or_fail(1, sizeof(*ul));
+  ul->group_rx = new_nr_pusch_rx(MAX_UL_PDUS_PER_SLOT);
+  return ul;
+}
+
+void free_nr_ul_slot(nr_ul_slot_t *ul)
+{
+  if (!ul)
+    return;
+  scratch_buf_free(&ul->n0_subband_power);
+  nr_ulsch_decoding_free(&ul->ulsch_decoding);
+  free(ul->group_rx);
+  free(ul);
+}
+
+void free_nr_pusch_buffers(nr_pusch_buffers_t *b)
+{
+  scratch_buf_free(&b->groups);
+  scratch_buf_free(&b->llrs);
+  scratch_buf_free(&b->code_blocks);
+}
+
+static void receive_srs(nr_ul_slot_t *ul)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  const fsn_t now = {ul->frame, ul->slot, gNB->frame_parms.numerology_index};
+  for (int i = 0; i < ul->n_srs; ++i) {
+    start_meas(&gNB->rx_srs_stats);
+    nfapi_nr_srs_toa_vendor_ext_pdu_t *ta_pdu = &ul->srs_toa_v_ext->pdu_list[ul->srs_toa_v_ext->number_of_pdus];
+    ta_pdu->num_ta = 0;
+    handle_srs(now, gNB, &ul->srs[i], &ul->srs_ind->pdu_list[i], ta_pdu);
+    if (ta_pdu->num_ta)
+      ul->srs_toa_v_ext->number_of_pdus++;
+    stop_meas(&gNB->rx_srs_stats);
+  }
+}
+
+/// Item 0: the SRS, if any. Then the PUCCH.
+static void receive_control_item(void *arg, int item)
+{
+  nr_ul_slot_t *ul = arg;
+  PHY_VARS_gNB *gNB = ul->gNB;
+  if (ul->n_srs > 0 && item-- == 0) {
+    receive_srs(ul);
+    return;
+  }
+  const NR_gNB_PUCCH_job_t *pucch = &ul->pucch[item];
+  const nfapi_nr_spatial_stream_index_t *p = &pucch->pucch_pdu.param_v4;
+  const uint16_t ant_port = get_first_ant_idx(gNB->enable_analog_das,
+                                              gNB->frame_parms.nb_antennas_tx / gNB->common_vars.num_beams_period,
+                                              pucch->pucch_pdu.beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
+                                              p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0);
+  reset_single_meas(&ul->meas_control[item]);
+  start_single_meas(&ul->meas_control[item]);
+  handle_pucch(gNB, gNB->common_vars.rxdataF + ant_port, pucch, &ul->uci_ind->uci_list[item]);
+  stop_single_meas(&ul->meas_control[item]);
+}
+
+static void control_received(void *arg)
+{
+  nr_ul_slot_t *ul = arg;
+  ul->done(ul->done_arg);
+}
+
+void nr_ul_slot_control_start(nr_ul_slot_t *ul,
+                              PHY_VARS_gNB *gNB,
+                              int frame_rx,
+                              int slot_rx,
+                              nfapi_nr_uci_indication_t *uci_ind,
+                              nfapi_nr_crc_indication_t *crc_ind,
+                              nfapi_nr_rx_data_indication_t *rx_ind,
+                              nfapi_nr_srs_indication_t *srs_ind,
+                              nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext,
+                              void (*done)(void *done_arg),
+                              void *done_arg)
+{
   const NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
-  const uint16_t ofdm_symbol_size = frame_parms->ofdm_symbol_size;
+  ul->gNB = gNB;
+  ul->frame = frame_rx;
+  ul->slot = slot_rx;
+  ul->uci_ind = uci_ind;
+  ul->crc_ind = crc_ind;
+  ul->rx_ind = rx_ind;
+  ul->srs_ind = srs_ind;
+  ul->srs_toa_v_ext = srs_toa_v_ext;
+  ul->done = done;
+  ul->done_arg = done_arg;
+  ul->num_to_decode = 0;
+  ul->num_dtx = 0;
+  reset_single_meas(&ul->meas_total);
+  reset_single_meas(&ul->meas_decoding);
+  start_single_meas(&ul->meas_total);
 
   fsn_t now = {frame_rx, slot_rx, frame_parms->numerology_index};
 
   spsc_q_drop_while(&gNB->pucch_queue, drop_old_pucch, &now);
-  NR_gNB_PUCCH_job_t pucch[MAX_NUM_NR_UCI_PDUS];
-  int n_pucch = spsc_q_get_while(&gNB->pucch_queue, get_current_pucch, &now, pucch, sizeof(*pucch), MAX_NUM_NR_UCI_PDUS);
+  ul->n_pucch = spsc_q_get_while(&gNB->pucch_queue, get_current_pucch, &now, ul->pucch, sizeof(*ul->pucch), MAX_NUM_NR_UCI_PDUS);
 
   spsc_q_drop_while(&gNB->pusch_queue, drop_old_pusch, &now);
-  NR_gNB_PUSCH_job_t pusch[MAX_UL_PDUS_PER_SLOT];
-  int n_pusch_jobs = spsc_q_get_while(&gNB->pusch_queue, get_current_pusch, &now, pusch, sizeof(*pusch), MAX_UL_PDUS_PER_SLOT);
+  ul->n_pusch = spsc_q_get_while(&gNB->pusch_queue, get_current_pusch, &now, ul->pusch, sizeof(*ul->pusch), MAX_UL_PDUS_PER_SLOT);
 
   spsc_q_drop_while(&gNB->srs_queue, drop_old_srs, &now);
-  NR_gNB_SRS_job_t srs[MAX_NUM_NR_SRS_PDUS];
-  int n_srs = spsc_q_get_while(&gNB->srs_queue, get_current_srs, &now, srs, sizeof(*srs), MAX_NUM_NR_SRS_PDUS);
+  ul->n_srs = spsc_q_get_while(&gNB->srs_queue, get_current_srs, &now, ul->srs, sizeof(*ul->srs), MAX_NUM_NR_SRS_PDUS);
 
-  LOG_D(PHY,"phy_procedures_gNB_uespec_RX frame %d, slot %d\n",frame_rx,slot_rx);
-  nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, frame_rx, slot_rx);
+  LOG_D(PHY, "%s frame %d, slot %d\n", __func__, frame_rx, slot_rx);
+  const nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, frame_rx, slot_rx);
+  ul->slot_type = slot_type;
   START_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
   {
     // Mask of occupied RBs, per symbol and PRB
     uint32_t rb_mask_ul[14][MAX_BWP_SIZE] = {0};
-    fill_ul_rb_mask(gNB, frame_rx, slot_rx, rb_mask_ul, pucch, n_pucch, pusch, n_pusch_jobs, srs, n_srs);
+    fill_ul_rb_mask(gNB, ul->frame, ul->slot, rb_mask_ul, ul->pucch, ul->n_pucch, ul->pusch, ul->n_pusch, ul->srs, ul->n_srs);
 
     int first_symb = 0, num_symb = 0;
     if (frame_parms->frame_type == TDD) {
-      const nfapi_nr_max_num_of_symbol_per_slot_t *slot_conf = gNB->gNB_config.tdd_table.max_tdd_periodicity_list[slot_rx].max_num_of_symbol_per_slot_list;
+      const nfapi_nr_max_num_of_symbol_per_slot_t *slot_conf = gNB->gNB_config.tdd_table.max_tdd_periodicity_list[ul->slot].max_num_of_symbol_per_slot_list;
       for (int symbol_count = 0; symbol_count < frame_parms->symbols_per_slot; symbol_count++) {
         if (slot_conf[symbol_count].slot_config.value == 1) {
           if (num_symb == 0)
@@ -1538,165 +1541,473 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
     } else {
       num_symb = frame_parms->symbols_per_slot;
     }
-    gNB_I0_measurements(gNB, slot_rx, first_symb, num_symb, rb_mask_ul);
+    gNB_I0_measurements(gNB, ul->slot, first_symb, num_symb, rb_mask_ul);
   }
   STOP_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
 
-  START_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
+
   uci_ind->header.transmit_timestamp = 0;
   uci_ind->sfn = frame_rx;
   uci_ind->slot = slot_rx;
-  uci_ind->num_ucis = n_pucch;
-  for (int i = 0; i < n_pucch; ++i) {
-    const nfapi_nr_spatial_stream_index_t *p = &pucch[i].pucch_pdu.param_v4;
-    const uint16_t ant_port = get_first_ant_idx(gNB->enable_analog_das,
-                                                frame_parms->nb_antennas_tx / gNB->common_vars.num_beams_period,
-                                                pucch[i].pucch_pdu.beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
-                                                p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0);
-    c16_t **rxdataF = gNB->common_vars.rxdataF + ant_port;
-    handle_pucch(gNB, rxdataF, &pucch[i], &uci_ind->uci_list[i]);
-  }
-  if (gNB->if_inst && uci_ind->num_ucis > 0)
-    gNB->if_inst->nr_uci_indication(uci_ind);
-
+  uci_ind->num_ucis = ul->n_pucch;
   srs_ind->header.transmit_timestamp = 0;
   srs_ind->sfn = frame_rx;
   srs_ind->slot = slot_rx;
-  srs_ind->number_of_pdus = n_srs;
+  srs_ind->number_of_pdus = ul->n_srs;
   srs_ind->control_length = 0;
   srs_toa_v_ext->header.transmit_timestamp = 0;
   srs_toa_v_ext->sfn = frame_rx;
   srs_toa_v_ext->slot = slot_rx;
   srs_toa_v_ext->number_of_pdus = 0;
-  for (int i = 0; i < n_srs; ++i) {
-    start_meas(&gNB->rx_srs_stats);
-    nfapi_nr_srs_toa_vendor_ext_pdu_t *ta_pdu = &srs_toa_v_ext->pdu_list[srs_toa_v_ext->number_of_pdus];
-    ta_pdu->num_ta = 0;
-    handle_srs(now, gNB, &srs[i], &srs_ind->pdu_list[i], ta_pdu);
-    if (ta_pdu->num_ta)
-      srs_toa_v_ext->number_of_pdus++;
-    stop_meas(&gNB->rx_srs_stats);
+
+  ul->groups = group_pusch_jobs(gNB, ul->pusch, ul->n_pusch);
+  if (ul->groups.n_active_groups > 0) {
+    const size_t size = frame_parms->nb_antennas_rx * frame_parms->N_RB_UL * sizeof(unsigned int);
+    allocCast2D(n0_subband_power,
+                unsigned int,
+                gNB->measurements.n0_subband_power,
+                frame_parms->nb_antennas_rx,
+                frame_parms->N_RB_UL,
+                false);
+    memcpy(scratch_buf_get(&ul->n0_subband_power, size), n0_subband_power, size);
   }
-  if (gNB->if_inst && srs_ind->number_of_pdus > 0)
-    gNB->if_inst->nr_srs_indication(srs_ind);
-  if (gNB->if_inst && srs_toa_v_ext->number_of_pdus > 0)
-    gNB->if_inst->nr_srs_toa_vendor_ext_indication(srs_toa_v_ext);
 
-  crc_ind->header.transmit_timestamp = 0;
-  crc_ind->sfn = frame_rx;
-  crc_ind->slot = slot_rx;
-  crc_ind->number_crcs = 0;
-  rx_ind->header.transmit_timestamp = 0;
-  rx_ind->sfn = frame_rx;
-  rx_ind->slot = slot_rx;
-  rx_ind->number_of_pdus = 0;
-  int ulsch_idx_to_decode[MAX_UL_PDUS_PER_SLOT];
-  int num_pusch = 0;
+  const int num_items = ul->n_pucch + (ul->n_srs > 0);
+  if (num_items > 0)
+    parallel_step_start(&ul->step, &gNB->threadPool, num_items, num_items, receive_control_item, control_received, ul);
+  else
+    control_received(ul);
+}
 
-  /* LLRs of the PUSCH of this slot, from the demodulation to the decoding, sliced per PUSCH by
-     nr_rx_pusch_group_tp(). Short HARQ-ACK punctures data and needs additional LLR storage; it can span
-     more than one symbol. The size also includes alignment of the four slices. */
-  int llr_need = 0;
-  for (int i = 0; i < n_pusch_jobs; i++) {
-    const nfapi_nr_pusch_pdu_t *p = &pusch[i].pusch_pdu;
-    llr_need += nr_get_pusch_llr_size(p);
+/// LLRs of all the groups. A simulator or the GPU has its own buffer.
+static int16_t *get_llr_buffer(nr_ul_slot_t *ul, int size)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  if (!gNB->pusch_llr_pool)
+    return scratch_buf_get(&ul->buffers->llrs, size * sizeof(int16_t));
+  AssertFatal(size <= gNB->pusch_llr_pool_size, "PUSCH need %d LLRs, buffer of %d\n", size, gNB->pusch_llr_pool_size);
+  return gNB->pusch_llr_pool;
+}
+
+static void pusch_groups_received(void *arg);
+
+static void small_group_received(void *arg)
+{
+  // in receive_small_group(): the task is not over
+}
+
+static void receive_small_group(void *arg, int item)
+{
+  nr_ul_slot_t *ul = arg;
+  const int g = ul->small_groups[item];
+  nr_rx_pusch_group_start(nr_pusch_rx_at(ul->group_rx, g),
+                          NULL,
+                          ul->group_mem[g],
+                          ul->group_llrs[g],
+                          ul->group_llr_size[g],
+                          ul->n0_subband_power.buf,
+                          small_group_received,
+                          NULL);
+}
+
+static void receive_next_large_group(void *arg)
+{
+  nr_ul_slot_t *ul = arg;
+  if (ul->next_large == ul->num_large) {
+    pusch_groups_received(ul);
+    return;
   }
-  // the PUSCH of a slot share the grid: check it before the stack array (no stack clash protection in the build)
-  const int llr_grid = frame_parms->N_RB_UL * NR_NB_SC_PER_RB * (2 * frame_parms->symbols_per_slot) * 8 * NR_MAX_NB_LAYERS
-                       + 4 * 32 * MAX_UL_PDUS_PER_SLOT;
-  AssertFatal(llr_need <= llr_grid,
-              "PUSCH of slot %d.%d need %d LLRs, more than the grid (%d)\n",
-              frame_rx,
-              slot_rx,
-              llr_need,
-              llr_grid);
-  // out of this call, the pool is not NULL only if persistent (init_nr_gNB_pusch_llr_pool())
-  const bool persistent_pool = gNB->pusch_llr_pool != NULL;
-  int16_t llr_stack[persistent_pool ? 1 : max(llr_need, 1)] __attribute__((aligned(64)));
-  if (!persistent_pool) {
-    gNB->pusch_llr_pool = llr_stack;
-    gNB->pusch_llr_pool_size = llr_need;
+  const int g = ul->large_groups[ul->next_large++];
+  nr_rx_pusch_group_start(nr_pusch_rx_at(ul->group_rx, g),
+                          &ul->gNB->threadPool,
+                          ul->group_mem[g],
+                          ul->group_llrs[g],
+                          ul->group_llr_size[g],
+                          ul->n0_subband_power.buf,
+                          receive_next_large_group,
+                          ul);
+}
+
+void nr_ul_slot_pusch_start(nr_ul_slot_t *ul, nr_pusch_buffers_t *buffers, void (*done)(void *done_arg), void *done_arg)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  ul->buffers = buffers;
+  ul->done = done;
+  ul->done_arg = done_arg;
+  const int num_groups = ul->groups.n_active_groups;
+  if (num_groups == 0) {
+    done(done_arg);
+    return;
   }
-  gNB->pusch_llr_pool_used = 0;
 
-  // Group the jobs using group index
-  NR_MU_MIMO_job_groups_t pusch_groups = group_pusch_jobs(gNB, pusch, n_pusch_jobs);
-
-  for (int i = 0; i < pusch_groups.n_active_groups; i++) {
-    int g = pusch_groups.active_groups[i];
-    int gsz = pusch_groups.size[g];
+  size_t mem_size[num_groups];
+  size_t total_mem = 0;
+  int total_llrs = 0;
+  ul->num_small = 0;
+  ul->num_large = 0;
+  ul->next_large = 0;
+  for (int i = 0; i < num_groups; i++) {
+    const int g = ul->groups.active_groups[i];
+    const int gsz = ul->groups.size[g];
     AssertFatal(gsz <= NR_MAX_NB_LAYERS, "Cannot handle group size > %d\n", NR_MAX_NB_LAYERS);
     NR_gNB_PUSCH *pusch_vars_group[gsz];
     const nfapi_nr_pusch_pdu_t *ulsch_pdu_group[gsz];
     uint32_t *unav_res_group[gsz];
-    // store pusch vars and ulsch pdu for group based processing
+    ul->group_llr_size[i] = 0;
     for (int u = 0; u < gsz; u++) {
-      int ulsch_id = pusch_groups.jobs[g][u];
+      const int ulsch_id = ul->groups.jobs[g][u];
       pusch_vars_group[u] = &gNB->pusch_vars[ulsch_id];
       ulsch_pdu_group[u] = &gNB->ulsch[ulsch_id].harq_process->ulsch_pdu;
       unav_res_group[u] = &gNB->ulsch[ulsch_id].unav_res;
+      /* Short HARQ-ACK punctures data and needs additional LLR storage; it can span more than one symbol. The size also
+         includes alignment of the four slices. */
+      ul->group_llr_size[i] += nr_get_pusch_llr_size(ulsch_pdu_group[u]);
     }
+    ul->group_llr_size[i] = ceil_mod(ul->group_llr_size[i], 32);
+    total_llrs += ul->group_llr_size[i];
+#ifdef DEBUG_RXDATA
+    // Dumping only ue index 0 for now
+    dump_pusch_rx_data(gNB, ulsch_pdu_group[0], ul->slot, 0);
+#endif
+    nr_pusch_rx_t *rx = nr_pusch_rx_at(ul->group_rx, i);
+    mem_size[i] = nr_rx_pusch_group_init(rx, gNB, pusch_vars_group, ulsch_pdu_group, unav_res_group, gsz, ul->frame, ul->slot);
+    total_mem += mem_size[i];
+    if (num_groups > 1 && nr_rx_pusch_group_num_re(rx) <= 2 * nr_gNB_re_per_task(gNB))
+      ul->small_groups[ul->num_small++] = i;
+    else
+      ul->large_groups[ul->num_large++] = i;
+  }
+  uint8_t *mem = scratch_buf_get(&buffers->groups, total_mem);
+  int16_t *llrs = get_llr_buffer(ul, total_llrs);
+  for (int i = 0; i < num_groups; i++) {
+    ul->group_mem[i] = mem;
+    mem += mem_size[i];
+    ul->group_llrs[i] = llrs;
+    llrs += ul->group_llr_size[i];
+  }
 
-    handle_pusch_rx_group_trigger(gNB, pusch_vars_group, ulsch_pdu_group, unav_res_group, gsz, frame_rx, slot_rx);
+  if (ul->num_small > 0)
+    parallel_step_start(&ul->step,
+                        &gNB->threadPool,
+                        ul->num_small,
+                        ul->num_small,
+                        receive_small_group,
+                        receive_next_large_group,
+                        ul);
+  else
+    receive_next_large_group(ul);
+}
 
-    for (int u = 0; u < gsz; u++) {
-      int ULSCH_id = pusch_groups.jobs[g][u];
-      NR_gNB_PUSCH *pusch_vars = &gNB->pusch_vars[ULSCH_id];
-      NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+static void pusch_decoded(void *arg)
+{
+  nr_ul_slot_t *ul = arg;
+  PHY_VARS_gNB *gNB = ul->gNB;
+  stop_single_meas(&ul->meas_decoding);
+  for (int i = 0; i < ul->num_to_decode; i++) {
+    const NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ul->to_decode[i]];
+    const NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ul->to_decode[i]];
+    NR_UL_gNB_HARQ_t *harq = ulsch->harq_process;
+    const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq->ulsch_pdu;
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
 
-      if (pusch_signal_detected(gNB, pusch_vars, ulsch) || get_softmodem_params()->phy_test) {
-        ulsch_idx_to_decode[num_pusch++] = ULSCH_id;
+    bool crc_valid = false;
+    // if all segments are done
+    if (harq->processedSegments == harq->C) {
+      if (harq->C > 1) {
+        int tbs = pusch_pdu->pusch_data.tb_size;
+        crc_valid = check_crc(harq->b, lenWithCrc(1, tbs << 3), crcType(1, tbs << 3));
       } else {
-        AssertFatal(ulsch->harq_process != NULL, "harq_pid %d is not allocated\n", ulsch->harq_pid);
-        const nfapi_nr_pusch_pdu_t *pdu = &ulsch->harq_process->ulsch_pdu;
-        NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
-        nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
-        nfapi_nr_rx_data_pdu_t *rx = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
-        nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch_vars, pdu, stats, NULL, 1, crc, rx);
-        pusch_DTX++;
-        gNBdumpScopeData(gNB, ulsch->slot, ulsch->frame, "ULSCH_DTX");
+        // When the number of code blocks is 1 (C = 1) and harq->processedSegments = 1, we can assume a good TB because of the
+        // CRC check made by the LDPC for early termination, so, no need to perform CRC check twice for a single code block
+        crc_valid = true;
+      }
+    }
+#if T_TRACER
+    {
+      // capture Rx Payload via T-Tracer for both CRC valid and invalid cases
+      NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+      int dmrs_port = get_dmrs_port(0, pusch_pdu->dmrs_ports);
+      int number_dmrs_symbols = 0;
+      for (int l = pusch_pdu->start_symbol_index; l < pusch_pdu->start_symbol_index + pusch_pdu->nr_of_symbols; l++)
+        number_dmrs_symbols += ((pusch_pdu->ul_dmrs_symb_pos) >> l) & 0x01;
+
+      log_ul_payload_rx_bits(ulsch->frame, ulsch->slot, frame_parms, pusch_pdu,
+                             number_dmrs_symbols, dmrs_port,
+                             (const uint8_t *)harq->b,
+                             pusch_pdu->pusch_data.tb_size);
+    }
+#endif
+
+    ul->tb[i].ack = crc_valid && !check_abort(&harq->abort_decode) && !pusch->DTX;
+  }
+  ul->done(ul->done_arg);
+}
+
+static void ulsch_decoded(void *arg)
+{
+  nr_ul_slot_t *ul = arg;
+  task_step_completed(&ul->decoding);
+}
+
+static void pusch_groups_received(void *arg)
+{
+  nr_ul_slot_t *ul = arg;
+  PHY_VARS_gNB *gNB = ul->gNB;
+  for (int i = 0; i < ul->groups.n_active_groups; i++) {
+    const int g = ul->groups.active_groups[i];
+    for (int u = 0; u < ul->groups.size[g]; u++) {
+      const int ULSCH_id = ul->groups.jobs[g][u];
+      const NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+      if (pusch_signal_detected(gNB, &gNB->pusch_vars[ULSCH_id], ulsch) || get_softmodem_params()->phy_test) {
+        ul->tb[ul->num_to_decode].new_tx = ulsch->harq_process->harq_to_be_cleared;
+        ul->to_decode[ul->num_to_decode++] = ULSCH_id;
+      } else {
+        ul->dtx[ul->num_dtx++] = ULSCH_id;
       }
     }
   }
+  if (ul->num_to_decode == 0) {
+    ul->done(ul->done_arg);
+    return;
+  }
+  start_single_meas(&ul->meas_decoding);
+  // the UCI in this task, while other ones decode the data
+  task_step_init(&ul->decoding, 2, pusch_decoded, ul);
+  nr_ulsch_decoding_start(&ul->ulsch_decoding,
+                          gNB,
+                          ul->frame,
+                          ul->slot,
+                          ul->to_decode,
+                          ul->num_to_decode,
+                          &ul->buffers->code_blocks,
+                          ulsch_decoded,
+                          ul);
+  nr_uci_decoding(gNB, ul->uci_ind, ul->num_to_decode, ul->to_decode, ul->frame, ul->slot);
+  task_step_completed(&ul->decoding);
+}
 
-  if (num_pusch > 0) {
-    START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
-    nr_uci_decoding(gNB, uci_ind, num_pusch, ulsch_idx_to_decode, frame_rx, slot_rx);
-    int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, rx_ind, crc_ind);
-    if (ret_nr_ulsch_procedures != 0)
-      LOG_E(NR_PHY, "Error in nr_ulsch_procedures, returned %d\n", ret_nr_ulsch_procedures);
-    STOP_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
+static void update_ulsch_stats(PHY_VARS_gNB *gNB, NR_gNB_PHY_STATS_t *stats, int ULSCH_id, bool dtx, bool new_tx)
+{
+  if (!stats)
+    return;
+  if (dtx) {
+    stats->ulsch_stats.DTX++;
+    // decoded anyway with phy-test
+    if (!get_softmodem_params()->phy_test)
+      return;
+  }
+  const NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+  const NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ULSCH_id];
+  const nfapi_nr_pusch_pdu_t *pdu = &ulsch->harq_process->ulsch_pdu;
+  if (!(pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+    return;
+  stats->frame = ulsch->frame;
+  stats->ulsch_stats.round_trials[ulsch->harq_process->round]++;
+  for (int aarx = 0; aarx < pdu->param_v4.numSpatialStreamIndices; aarx++) {
+    stats->ulsch_stats.power[aarx] = dB_fixed_x10(pusch->ulsch_power[aarx]);
+    stats->ulsch_stats.noise_power[aarx] = dB_fixed_x10(pusch->ulsch_noise_power[aarx]);
+  }
+  if (!new_tx) {
+    stats->ulsch_stats.current_Qm = pdu->qam_mod_order;
+    stats->ulsch_stats.current_RI = pdu->nrOfLayers;
+    stats->ulsch_stats.total_bytes_tx += pdu->pusch_data.tb_size;
+  }
+}
+
+/// CRC and RX data indications of the PUSCH without signal and of the decoded ones
+static void fill_ulsch_indications(nr_ul_slot_t *ul)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  nfapi_nr_crc_indication_t *crc_ind = ul->crc_ind;
+  nfapi_nr_rx_data_indication_t *rx_ind = ul->rx_ind;
+  crc_ind->header.transmit_timestamp = 0;
+  crc_ind->sfn = ul->frame;
+  crc_ind->slot = ul->slot;
+  crc_ind->number_crcs = 0;
+  rx_ind->header.transmit_timestamp = 0;
+  rx_ind->sfn = ul->frame;
+  rx_ind->slot = ul->slot;
+  rx_ind->number_of_pdus = 0;
+
+  for (int i = 0; i < ul->num_dtx; i++) {
+    const int ULSCH_id = ul->dtx[i];
+    const NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+    const NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ULSCH_id];
+    NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
+    update_ulsch_stats(gNB, stats, ULSCH_id, true, false);
+    nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
+    nfapi_nr_rx_data_pdu_t *rx = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
+    nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch, &ulsch->harq_process->ulsch_pdu, stats, NULL, 1, crc, rx);
+    gNBdumpScopeData(gNB, ulsch->slot, ulsch->frame, "ULSCH_DTX");
   }
 
-  if (gNB->if_inst && crc_ind->number_crcs > 0)
-    gNB->if_inst->nr_crc_indication(crc_ind);
-  if (gNB->if_inst && rx_ind->number_of_pdus > 0)
-    gNB->if_inst->nr_rx_data_indication(rx_ind);
+  for (int i = 0; i < ul->num_to_decode; i++) {
+    const int ULSCH_id = ul->to_decode[i];
+    NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+    const NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ULSCH_id];
+    NR_UL_gNB_HARQ_t *harq = ulsch->harq_process;
+    const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq->ulsch_pdu;
+    NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
+    update_ulsch_stats(gNB, stats, ULSCH_id, pusch->DTX, ul->tb[i].new_tx);
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
 
-  STOP_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
+    nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
+    nfapi_nr_rx_data_pdu_t *pdu = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
+    if (ul->tb[i].ack) {
+      LOG_D(NR_PHY,
+            "[gNB %d] ULSCH %d: Setting ACK for SFN/SF %d.%d (rnti %x, pid %d, ndi %d, status %d, round %d, TBS %d, Max interation "
+            "(all seg) %d)\n",
+            gNB->Mod_id,
+            ULSCH_id,
+            ulsch->frame,
+            ulsch->slot,
+            ulsch->rnti,
+            ulsch->harq_pid,
+            pusch_pdu->pusch_data.new_data_indicator,
+            ulsch->active,
+            harq->round,
+            pusch_pdu->pusch_data.tb_size,
+            ulsch->max_ldpc_iterations);
+      nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch, pusch_pdu, stats, ulsch->harq_process->b, 0, crc, pdu);
+      LOG_D(PHY, "ULSCH received ok \n");
+      harq->round = 0;
+      ulsch->last_iteration_cnt = ulsch->max_ldpc_iterations - 1; // Setting to max_ldpc_iterations - 1 is sufficient given that this variable is only used for checking for failure
+    } else {
+      LOG_D(PHY,
+            "[gNB %d] ULSCH: Setting NAK for SFN/SF %d/%d (pid %d, ndi %d, status %d, round %d, RV %d, prb_start %d, prb_size %d, "
+            "TBS %d)\n",
+            gNB->Mod_id,
+            ulsch->frame,
+            ulsch->slot,
+            ulsch->harq_pid,
+            pusch_pdu->pusch_data.new_data_indicator,
+            ulsch->active,
+            harq->round,
+            harq->ulsch_pdu.pusch_data.rv_index,
+            harq->ulsch_pdu.rb_start,
+            harq->ulsch_pdu.rb_size,
+            pusch_pdu->pusch_data.tb_size);
+      nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch, pusch_pdu, stats, NULL, 0, crc, pdu);
+      gNBdumpScopeData(gNB, ulsch->slot, ulsch->frame, "ULSCH_NACK");
+      LOG_D(PHY, "ULSCH %d in error\n",ULSCH_id);
+      ulsch->last_iteration_cnt = ulsch->max_ldpc_iterations; // Setting to max_ldpc_iterations is sufficient given that this variable is only used for checking for failure
+    }
+  }
+}
 
-  if (n_pucch > 0 || num_pusch > 0) {
-    UNUSED(ofdm_symbol_size); // only used if T activated
+static void merge_slot_meas(nr_ul_slot_t *ul)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  if (!cpu_meas_enabled)
+    return;
+  for (int i = 0; i < ul->n_pucch; i++) {
+    const int format = ul->pucch[i].pucch_pdu.format_type;
+    merge_single_meas(format < 2 ? &gNB->pucch01_proc_rx : &gNB->pucch23_proc_rx, &ul->meas_control[i]);
+  }
+  for (int i = 0; i < ul->groups.n_active_groups; i++) {
+    const nr_pusch_rx_meas_t *m = nr_pusch_rx_get_meas(nr_pusch_rx_at(ul->group_rx, i));
+    merge_single_meas(&gNB->rx_pusch_stats, &m->total);
+    merge_single_meas(&gNB->ulsch_channel_estimation_stats, &m->channel_estimation);
+    merge_single_meas(&gNB->pusch_channel_estimation_antenna_processing_stats, &m->antenna_processing);
+    merge_single_meas(&gNB->rx_pusch_init_stats, &m->init);
+    merge_single_meas(&gNB->pusch_extraction_stats, &m->extraction);
+    merge_single_meas(&gNB->rx_pusch_symbol_processing_stats, &m->symbol_processing);
+  }
+  if (ul->num_to_decode > 0) {
+    nr_ulsch_decoding_end(&ul->ulsch_decoding);
+    MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, &ul->meas_decoding, ul->slot_type, NR_UPLINK_SLOT);
+  }
+  MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->phy_proc_rx, &ul->meas_total, ul->slot_type, NR_UPLINK_SLOT);
+}
+
+int nr_ul_slot_end(nr_ul_slot_t *ul)
+{
+  PHY_VARS_gNB *gNB = ul->gNB;
+  fill_ulsch_indications(ul);
+
+  const NR_IF_Module_t *mac = gNB->if_inst;
+  // the MAC does not schedule UCI on PUSCH: only the UCI on PUCCH are indicated, the others follow them in the list
+  if (mac && ul->n_pucch > 0) {
+    const int num_ucis = ul->uci_ind->num_ucis;
+    ul->uci_ind->num_ucis = ul->n_pucch;
+    mac->nr_uci_indication(ul->uci_ind);
+    ul->uci_ind->num_ucis = num_ucis;
+  }
+  if (mac && ul->srs_ind->number_of_pdus > 0)
+    mac->nr_srs_indication(ul->srs_ind);
+  if (mac && ul->srs_toa_v_ext->number_of_pdus > 0)
+    mac->nr_srs_toa_vendor_ext_indication(ul->srs_toa_v_ext);
+  if (mac && ul->crc_ind->number_crcs > 0)
+    mac->nr_crc_indication(ul->crc_ind);
+  if (mac && ul->rx_ind->number_of_pdus > 0)
+    mac->nr_rx_data_indication(ul->rx_ind);
+  // the indication points to the data of the HARQ process
+  for (int i = 0; i < ul->num_to_decode; i++) {
+    NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ul->to_decode[i]];
+    if ((ulsch->harq_process->ulsch_pdu.pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA) && ul->tb[i].ack)
+      __atomic_store_n(&ulsch->active, false, __ATOMIC_RELEASE);
+  }
+
+  stop_single_meas(&ul->meas_total);
+  merge_slot_meas(ul);
+
+  if (ul->n_pucch > 0 || ul->num_to_decode > 0) {
+    // to log T_GNB_PHY_PUCCH_PUSCH_IQ only when we try to decode
     T(T_GNB_PHY_PUCCH_PUSCH_IQ,
-      T_INT(frame_rx),
-      T_INT(slot_rx),
-      T_BUFFER(&gNB->common_vars.rxdataF[0][0], frame_parms->symbols_per_slot * ofdm_symbol_size * 4));
+      T_INT(ul->frame),
+      T_INT(ul->slot),
+      T_BUFFER(&gNB->common_vars.rxdataF[0][0], gNB->frame_parms.symbols_per_slot * gNB->frame_parms.ofdm_symbol_size * 4));
   }
 
 #ifdef E3_AGENT
-  /* Hand this slot's IQ to the L1-KPM SM (RF=2) via /e3_ran_buffers. rx_func()
-   * only reaches here on UL and mixed slots, so the subscription is the only
-   * thing left to check. */
+  /* Hand this slot's IQ to the L1-KPM SM (RF=2) via /e3_ran_buffers. Only UL and mixed slots reach this, so the
+   * subscription is the only thing left to check. */
   if (l1_kpm_sm_has_subscribers()) {
-    e3_ran_buffers_push_rxdataF(gNB, frame_rx, slot_rx);
+    e3_ran_buffers_push_rxdataF(gNB, ul->frame, ul->slot);
   }
 #endif // E3_AGENT
+  return ul->num_dtx;
+}
 
-  if (!persistent_pool) {
-    gNB->pusch_llr_pool = NULL; // stack array of this call
-    gNB->pusch_llr_pool_size = 0;
-  }
-  return pusch_DTX;
+static void ul_step_completed(void *ans)
+{
+  completed_task_ans(ans);
+}
+
+int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
+                                 int frame_rx,
+                                 int slot_rx,
+                                 nfapi_nr_uci_indication_t *uci_ind,
+                                 nfapi_nr_crc_indication_t *crc_ind,
+                                 nfapi_nr_rx_data_indication_t *rx_ind,
+                                 nfapi_nr_srs_indication_t *srs_ind,
+                                 nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext)
+{
+  nr_ul_slot_t *ul = new_nr_ul_slot();
+  nr_pusch_buffers_t buffers = {0};
+  task_ans_t ans;
+  init_task_ans(&ans, 1);
+  nr_ul_slot_control_start(ul,
+                           gNB,
+                           frame_rx,
+                           slot_rx,
+                           uci_ind,
+                           crc_ind,
+                           rx_ind,
+                           srs_ind,
+                           srs_toa_v_ext,
+                           ul_step_completed,
+                           &ans);
+  join_task_ans(&ans);
+  init_task_ans(&ans, 1);
+  nr_ul_slot_pusch_start(ul, &buffers, ul_step_completed, &ans);
+  join_task_ans(&ans);
+  const int num_dtx = nr_ul_slot_end(ul);
+  free_nr_pusch_buffers(&buffers);
+  free_nr_ul_slot(ul);
+  return num_dtx;
 }
 
 void nr_save_ul_tti_req(PHY_VARS_gNB *gNB, nfapi_nr_ul_tti_request_t *UL_tti_req)

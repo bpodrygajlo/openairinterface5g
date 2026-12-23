@@ -10,6 +10,8 @@
 #define NR_ULSCH_H_
 
 #include "PHY/defs_gNB.h"
+#include "common/utils/scratch_buf.h"
+#include "openair2/NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "common/utils/threadPool/thread-pool.h"
 #include "time_meas.h"
 
@@ -19,21 +21,31 @@ void free_gNB_ulsch(NR_gNB_ULSCH_t *ulsch, uint16_t N_RB_UL);
 
 NR_gNB_ULSCH_t new_gNB_ulsch(uint8_t max_ldpc_iterations, uint16_t N_RB_UL);
 
-/*! \brief Perform PUSCH decoding for the whole current received TTI. TS 38.212 V15.4.0 subclause 6.2
-  @param phy_vars_gNB, Pointer to PHY data structure for gNB
-  @param frame_parms, Pointer to frame descriptor structure
-  @param frame, current received frame
-  @param nr_tti_rx, current received TTI
-  @param ULSCH_ids, array of ULSCH ids
-  @param nb_pusch, number of uplink shared channels
-*/
+/// Decoding of the PUSCH of a slot, zero initialized. TS 38.212 subclause 6.2
+typedef struct {
+  PHY_VARS_gNB *gNB;
+  int nb_pusch;
+  int ULSCH_ids[MAX_UL_PDUS_PER_SLOT];
+  nrLDPC_slot_decoding_parameters_t params;
+  scratch_buf_t TBs;
+  void (*done)(void *done_arg);
+  void *done_arg;
+} nr_ulsch_decoding_t;
 
-int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
-                      NR_DL_FRAME_PARMS *frame_parms,
-                      uint32_t frame,
-                      uint8_t nr_tti_rx,
-                      int *ULSCH_ids,
-                      int nb_pusch);
+/// Does not wait: done is called at the end, from any thread, possibly before this returns. The result is in the HARQ
+/// process of each ULSCH. c_buf, for the decoded code blocks, is used until then.
+void nr_ulsch_decoding_start(nr_ulsch_decoding_t *d,
+                             PHY_VARS_gNB *gNB,
+                             int frame,
+                             int slot,
+                             const int *ULSCH_ids,
+                             int nb_pusch,
+                             scratch_buf_t *c_buf,
+                             void (*done)(void *done_arg),
+                             void *done_arg);
+/// After done, one slot at a time: time statistics of the decoder
+void nr_ulsch_decoding_end(const nr_ulsch_decoding_t *d);
+void nr_ulsch_decoding_free(nr_ulsch_decoding_t *d);
 
 void dump_pusch_stats(FILE *fd,PHY_VARS_gNB *gNB);
 int get_pusch_cqi(const NR_gNB_PUSCH *pusch, int frame, int slot);

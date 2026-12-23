@@ -87,28 +87,28 @@ NR_gNB_ULSCH_t new_gNB_ulsch(uint8_t max_ldpc_iterations, uint16_t N_RB_UL)
   return (ulsch);
 }
 
-int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
-                      NR_DL_FRAME_PARMS *frame_parms,
-                      uint32_t frame,
-                      uint8_t nr_tti_rx,
-                      int *ULSCH_ids,
-                      int nb_pusch)
+/// All the PUSCH in error, without decoding
+static void ulsch_not_decoded(const nr_ulsch_decoding_t *d)
 {
-  nrLDPC_TB_decoding_parameters_t TBs[nb_pusch];
-  memset(TBs, 0, sizeof(TBs));
-  nrLDPC_slot_decoding_parameters_t slot_parameters = {.frame = frame,
-                                                       .slot = nr_tti_rx,
-                                                       .nb_TBs = nb_pusch,
-                                                       .threadPool = &phy_vars_gNB->threadPool,
-                                                       .TBs = TBs};
+  for (int i = 0; i < d->nb_pusch; i++) {
+    NR_UL_gNB_HARQ_t *harq_process = d->gNB->ulsch[d->ULSCH_ids[i]].harq_process;
+    harq_process->processedSegments = 0;
+    harq_process->C = max(harq_process->C, 1);
+  }
+}
 
+/// Fills the parameters of the decoder, returns 0 on success
+static int prepare_ulsch_decoding(nr_ulsch_decoding_t *d, scratch_buf_t *c_buf)
+{
+  PHY_VARS_gNB *gNB = d->gNB;
+  nrLDPC_TB_decoding_parameters_t *TBs = d->params.TBs;
   int max_num_segments = 0;
   size_t c_size = 0; // bytes of the decoded code blocks of all the TBs
 
-  for (uint8_t pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
-    uint8_t ULSCH_id = ULSCH_ids[pusch_id];
-    NR_gNB_ULSCH_t *ulsch = &phy_vars_gNB->ulsch[ULSCH_id];
-    NR_gNB_PUSCH *pusch = &phy_vars_gNB->pusch_vars[ULSCH_id];
+  for (uint8_t pusch_id = 0; pusch_id < d->nb_pusch; pusch_id++) {
+    uint8_t ULSCH_id = d->ULSCH_ids[pusch_id];
+    NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
+    NR_gNB_PUSCH *pusch = &gNB->pusch_vars[ULSCH_id];
     NR_UL_gNB_HARQ_t *harq_process = ulsch->harq_process;
     const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
     uint8_t harq_pid = ulsch->harq_pid;
@@ -128,10 +128,10 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
 
 
     // The harq_pid is not unique among the active HARQ processes in the instance so we use ULSCH_id instead
-    TB_parameters->harq_unique_pid = (phy_vars_gNB->max_nb_pusch * harq_pid) + ULSCH_id;
+    TB_parameters->harq_unique_pid = (gNB->max_nb_pusch * harq_pid) + ULSCH_id;
     AssertFatal(TB_parameters->harq_unique_pid < 0xffffffff,
                 "harq_unique_pid >= %d, harq_pid %d, ULSCH_id %d\n",
-                16 * phy_vars_gNB->max_nb_pusch,
+                16 * gNB->max_nb_pusch,
                 harq_pid,
                 ULSCH_id);
 
@@ -146,22 +146,6 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
 
     TB_parameters->BG = pusch_pdu->maintenance_parms_v3.ldpcBaseGraph;
     TB_parameters->A = pusch_pdu->pusch_data.tb_size << 3;
-    NR_gNB_PHY_STATS_t *stats = get_phy_stats(phy_vars_gNB, ulsch->rnti);
-    if (stats) {
-      stats->frame = frame;
-      stats->ulsch_stats.round_trials[harq_process->round]++;
-      const uint8_t num_streams = pusch_pdu->param_v4.numSpatialStreamIndices;
-      for (int aarx = 0; aarx < num_streams; aarx++) {
-        stats->ulsch_stats.power[aarx] = dB_fixed_x10(pusch->ulsch_power[aarx]);
-        stats->ulsch_stats.noise_power[aarx] = dB_fixed_x10(pusch->ulsch_noise_power[aarx]);
-      }
-      if (!harq_process->harq_to_be_cleared) {
-        stats->ulsch_stats.current_Qm = TB_parameters->Qm;
-        stats->ulsch_stats.current_RI = TB_parameters->nb_layers;
-        stats->ulsch_stats.total_bytes_tx += pusch_pdu->pusch_data.tb_size;
-      }
-    }
-
     LOG_D(PHY,
           "ULSCH Decoding, harq_pid %d rnti %x TBS %d G %d mcs %d Nl %d nb_rb %d, Qm %d, Coderate %f RV %d round %d new RX %d\n",
           harq_pid,
@@ -209,7 +193,7 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
 
 #ifdef DEBUG_ULSCH_DECODING
     printf("ulsch decoding nr segmentation Z %d\n", TB_parameters->Z);
-    if (!frame % 100)
+    if (!d->params.frame % 100)
       printf("K %d C %d Z %d \n", TB_parameters->K, TB_parameters->C, TB_parameters->Z);
     printf("Segmentation: C %d, K %d\n", TB_parameters->C, TB_parameters->K);
 #endif
@@ -221,25 +205,23 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
     set_abort(&harq_process->abort_decode, false);
   }
 
-  DevAssert(c_size > 0);
 #ifndef LDPC_CUDA
-  // decoded code blocks of all the TBs, block r of a TB at r * K / 8: only used during this call
-  uint8_t c_slot[c_size] __attribute__((aligned(32)));
-  uint8_t *c_next = c_slot;
+  // decoded code blocks of all the TBs, block r of a TB at r * K / 8: only used until the end of the decoding
+  uint8_t *c_next = scratch_buf_get(c_buf, c_size);
 #endif
 
-  for (uint8_t pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
-    uint8_t ULSCH_id = ULSCH_ids[pusch_id];
-    NR_gNB_ULSCH_t *ulsch = &phy_vars_gNB->ulsch[ULSCH_id];
+  for (uint8_t pusch_id = 0; pusch_id < d->nb_pusch; pusch_id++) {
+    uint8_t ULSCH_id = d->ULSCH_ids[pusch_id];
+    NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
     NR_UL_gNB_HARQ_t *harq_process = ulsch->harq_process;
     const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
     if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
       continue;
 
 #ifdef LDPC_CUDA
-    int16_t *ulsch_llr = phy_vars_gNB->pusch_vars[ULSCH_id].llr_dev;
+    int16_t *ulsch_llr = gNB->pusch_vars[ULSCH_id].llr_dev;
 #else
-    int16_t *ulsch_llr = phy_vars_gNB->pusch_vars[ULSCH_id].ulsch_llrs;
+    int16_t *ulsch_llr = gNB->pusch_vars[ULSCH_id].ulsch_llrs;
 #endif
 
     if (!ulsch_llr) {
@@ -287,18 +269,20 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
       }
     }
   }
+  return 0;
+}
 
-  int ret_decoder = phy_vars_gNB->nrLDPC_coding_interface.nrLDPC_coding_decoder(&slot_parameters);
-  // post decode
-  nr_slot_type_t slot_type = nr_slot_select(&phy_vars_gNB->gNB_config, frame, nr_tti_rx);
-  for (uint8_t pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
-    uint8_t ULSCH_id = ULSCH_ids[pusch_id];
-    NR_gNB_ULSCH_t *ulsch = &phy_vars_gNB->ulsch[ULSCH_id];
-    NR_UL_gNB_HARQ_t *harq_process = ulsch->harq_process;
+static void ulsch_segments_decoded(void *arg)
+{
+  nr_ulsch_decoding_t *d = arg;
+  PHY_VARS_gNB *gNB = d->gNB;
+  for (int pusch_id = 0; pusch_id < d->nb_pusch; pusch_id++) {
+    uint8_t ULSCH_id = d->ULSCH_ids[pusch_id];
+    NR_UL_gNB_HARQ_t *harq_process = gNB->ulsch[ULSCH_id].harq_process;
     const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
     if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
       continue;
-    nrLDPC_TB_decoding_parameters_t *TB_parameters = &TBs[pusch_id];
+    const nrLDPC_TB_decoding_parameters_t *TB_parameters = &d->params.TBs[pusch_id];
 
     uint32_t offset = 0, r_offset = 0;
     LOG_D(PHY, "C = %d\n", TB_parameters->C);
@@ -312,8 +296,6 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
       }
       offset += seg_len;
       r_offset += (harq_process->K >> 3);
-
-      MERGE_SINGLE_MEAS_FULL_SLOT(&phy_vars_gNB->ts_ldpc_decode, &TB_parameters->ts_ldpc_decode[r], slot_type, NR_UPLINK_SLOT);
     }
     bool crcok = (harq_process->processedSegments == TB_parameters->C);
     if (!crcok)
@@ -321,6 +303,54 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
 
     harq_process->harq_to_be_cleared = false;
   }
+  d->done(d->done_arg);
+}
 
-  return ret_decoder;
+void nr_ulsch_decoding_start(nr_ulsch_decoding_t *d,
+                             PHY_VARS_gNB *gNB,
+                             int frame,
+                             int slot,
+                             const int *ULSCH_ids,
+                             int nb_pusch,
+                             scratch_buf_t *c_buf,
+                             void (*done)(void *done_arg),
+                             void *done_arg)
+{
+  AssertFatal(nb_pusch <= sizeofArray(d->ULSCH_ids), "%d PUSCH to decode\n", nb_pusch);
+  d->gNB = gNB;
+  d->nb_pusch = nb_pusch;
+  memcpy(d->ULSCH_ids, ULSCH_ids, nb_pusch * sizeof(*ULSCH_ids));
+  d->done = done;
+  d->done_arg = done_arg;
+  const size_t tb_size = nb_pusch * sizeof(nrLDPC_TB_decoding_parameters_t);
+  d->params = (nrLDPC_slot_decoding_parameters_t){.frame = frame,
+                                                  .slot = slot,
+                                                  .nb_TBs = nb_pusch,
+                                                  .threadPool = &gNB->threadPool,
+                                                  .TBs = scratch_buf_get(&d->TBs, tb_size),
+                                                  .done = ulsch_segments_decoded,
+                                                  .done_arg = d};
+  memset(d->params.TBs, 0, tb_size);
+  // a decoder that fails does not call done
+  if (prepare_ulsch_decoding(d, c_buf) != 0 || gNB->nrLDPC_coding_interface.nrLDPC_coding_decoder(&d->params) != 0) {
+    LOG_E(NR_PHY, "%d.%d error in the decoding of %d PUSCH\n", frame, slot, nb_pusch);
+    ulsch_not_decoded(d);
+    done(done_arg);
+  }
+}
+
+void nr_ulsch_decoding_end(const nr_ulsch_decoding_t *d)
+{
+  PHY_VARS_gNB *gNB = d->gNB;
+  const nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, d->params.frame, d->params.slot);
+  for (int i = 0; i < d->nb_pusch; i++) {
+    const nrLDPC_TB_decoding_parameters_t *TB = &d->params.TBs[i];
+    for (int r = 0; r < TB->C; r++)
+      MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->ts_ldpc_decode, &TB->ts_ldpc_decode[r], slot_type, NR_UPLINK_SLOT);
+  }
+}
+
+void nr_ulsch_decoding_free(nr_ulsch_decoding_t *d)
+{
+  scratch_buf_free(&d->TBs);
 }

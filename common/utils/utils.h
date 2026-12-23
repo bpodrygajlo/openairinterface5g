@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,11 @@ extern "C" {
 
 #ifdef MALLOC_TRACE
 #define malloc myMalloc
+#endif
+
+/// Structure of the given type that has ptr as its member
+#ifndef container_of // also in DPDK
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #endif
 
 #define sizeofArray(a) (sizeof(a)/sizeof(*(a)))

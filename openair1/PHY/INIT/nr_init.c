@@ -55,30 +55,42 @@ int l1_north_init_gNB()
   return 0;
 }
 
+static NR_gNB_PHY_STATS_t *find_phy_stats(PHY_VARS_gNB *gNB, uint16_t rnti, NR_gNB_PHY_STATS_t **first_free)
+{
+  // TODO reimplement with hashtable?
+  *first_free = NULL;
+  for (int i = 0; i < MAX_MOBILES_PER_GNB; i++) {
+    NR_gNB_PHY_STATS_t *stats = &gNB->phy_stats[i];
+    if (!__atomic_load_n(&stats->active, __ATOMIC_ACQUIRE)) {
+      if (!*first_free)
+        *first_free = stats;
+    } else if (stats->rnti == rnti) {
+      return stats;
+    }
+  }
+  return NULL;
+}
+
+/// Called from DL and UL tasks
 NR_gNB_PHY_STATS_t *get_phy_stats(PHY_VARS_gNB *gNB, uint16_t rnti)
 {
-  // TODO reimplement with hashtable? also called from both UL/DL => not
-  // thread-safe
-  NR_gNB_PHY_STATS_t *stats;
-  int first_free = -1;
-  for (int i = 0; i < MAX_MOBILES_PER_GNB; i++) {
-    stats = &gNB->phy_stats[i];
-    if (stats->active && stats->rnti == rnti)
-      return stats;
-    else if (!stats->active && first_free == -1)
-      first_free = i;
+  static pthread_mutex_t new_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+  NR_gNB_PHY_STATS_t *first_free;
+  NR_gNB_PHY_STATS_t *stats = find_phy_stats(gNB, rnti, &first_free);
+  if (stats)
+    return stats;
+
+  mutexlock(new_stats_mutex);
+  stats = find_phy_stats(gNB, rnti, &first_free);
+  if (!stats && first_free) {
+    stats = first_free;
+    stats->rnti = rnti;
+    memset(&stats->dlsch_stats, 0, sizeof(stats->dlsch_stats));
+    memset(&stats->ulsch_stats, 0, sizeof(stats->ulsch_stats));
+    memset(&stats->uci_stats, 0, sizeof(stats->uci_stats));
+    __atomic_store_n(&stats->active, true, __ATOMIC_RELEASE);
   }
-
-  if (first_free < 0)
-    return NULL;
-
-  // new stats
-  stats = &gNB->phy_stats[first_free];
-  stats->active = true;
-  stats->rnti = rnti;
-  memset(&stats->dlsch_stats, 0, sizeof(stats->dlsch_stats));
-  memset(&stats->ulsch_stats, 0, sizeof(stats->ulsch_stats));
-  memset(&stats->uci_stats, 0, sizeof(stats->uci_stats));
+  mutexunlock(new_stats_mutex);
   return stats;
 }
 
@@ -92,8 +104,8 @@ void reset_active_stats(PHY_VARS_gNB *gNB, int frame)
   }
 }
 
-/* Persistent PUSCH LLR buffer instead of the stack array of phy_procedures_gNB_uespec_RX(), for the GPU (mapped
-   memory) or a simulator reading the LLRs after the call. Worst case of a slot: the PUSCH share the grid, the layers
+/* PUSCH LLR buffer instead of the one of each reception, for the GPU (mapped memory) or a simulator reading the LLRs
+   after the reception. Worst case of a slot: the PUSCH share the grid, the layers
    of a MU-MIMO group add up to at most NR_MAX_NB_LAYERS, 8 bits per RE and layer at most (256QAM), the UCI LLRs
    come from the same REs. Short HARQ-ACK also occupies a separate slice, so reserve at most two copies
    of the grid, plus slice alignment. */
@@ -114,7 +126,6 @@ void init_nr_gNB_pusch_llr_pool(PHY_VARS_gNB *gNB)
 
 void free_nr_gNB_pusch_llr_pool(PHY_VARS_gNB *gNB)
 {
-  // not NULL out of phy_procedures_gNB_uespec_RX(): the persistent buffer
   if (!gNB->pusch_llr_pool)
     return;
 #ifdef LDPC_CUDA
@@ -241,7 +252,7 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
   init_nr_prach(gNB);
 
 #ifdef LDPC_CUDA
-  init_nr_gNB_pusch_llr_pool(gNB); // the GPU reads the LLRs: mapped memory, not the stack
+  init_nr_gNB_pusch_llr_pool(gNB); // the GPU reads the LLRs: mapped memory
 #endif
 
   gNB->pusch_vars = (NR_gNB_PUSCH *)malloc16_clear(gNB->max_nb_pusch * sizeof(NR_gNB_PUSCH));

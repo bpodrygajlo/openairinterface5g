@@ -336,7 +336,7 @@ void nr_decode_pucch0(PHY_VARS_gNB *gNB,
             xrtmag_next_dBtimes10);
     }
   }
-  gNB->bad_pucch += no_conf;
+  __atomic_fetch_add(&gNB->bad_pucch, no_conf, __ATOMIC_RELAXED); // PUCCH are received in parallel
   // first bit of bitmap for sr presence and second bit for acknack presence
   uci_pdu->pduBitmap = pucch_pdu->sr_flag | ((pucch_pdu->bit_len_harq > 0) << 1);
   uci_pdu->pucch_format = 0; // format 0
@@ -896,7 +896,7 @@ void nr_decode_pucch1(PHY_VARS_gNB *gNB,
       LOG_D(PHY, "%d.%d PUCCH F1 bad confidence: %d threshold, %d,\n", frame, slot, gNB->pucch0_thres, SNRtimes10);
     }
   }
-  gNB->bad_pucch += no_conf;
+  __atomic_fetch_add(&gNB->bad_pucch, no_conf, __ATOMIC_RELAXED); // PUCCH are received in parallel
   // first bit of bitmap for sr presence and second bit for acknack presence
   uci_pdu->pduBitmap = pucch_pdu->sr_flag | ((pucch_pdu->bit_len_harq > 0) << 1);
   uci_pdu->pucch_format = 1; // format 1

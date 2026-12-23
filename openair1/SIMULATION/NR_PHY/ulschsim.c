@@ -53,6 +53,21 @@ nrUE_params_t *get_nrUE_params(void) {
 }
 
 configmodule_interface_t *uniqCfg = NULL;
+static void ulsch_decoded(void *ans)
+{
+  completed_task_ans(ans);
+}
+
+static void decode_ulsch(PHY_VARS_gNB *gNB, int frame, int slot, const int *ulsch_ids, int nb_tb)
+{
+  static nr_ulsch_decoding_t decoding;
+  static scratch_buf_t code_blocks;
+  task_ans_t ans;
+  init_task_ans(&ans, 1);
+  nr_ulsch_decoding_start(&decoding, gNB, frame, slot, ulsch_ids, nb_tb, &code_blocks, ulsch_decoded, &ans);
+  join_task_ans(&ans);
+}
+
 int main(int argc, char **argv)
 {
   stop = false;
@@ -545,7 +560,7 @@ int main(int argc, char **argv)
       }
 
       start_meas(&ts_together);
-      nr_ulsch_decoding(gNB, frame_parms, frame, subframe, ulsch_ids, nb_tb);
+      decode_ulsch(gNB, frame, subframe, ulsch_ids, nb_tb);
       stop_meas(&ts_together);
       for (int k = 0; k < nb_tb; k++) {
         NR_UL_gNB_HARQ_t *harq = gNB->ulsch[k].harq_process;
@@ -565,7 +580,7 @@ int main(int argc, char **argv)
         NR_UL_gNB_HARQ_t *harq = gNB->ulsch[k].harq_process;
         harq->harq_to_be_cleared = true;
         start_meas(&ts_alone);
-        nr_ulsch_decoding(gNB, frame_parms, frame, subframe, &ulsch_ids[k], 1);
+        decode_ulsch(gNB, frame, subframe, &ulsch_ids[k], 1);
         stop_meas(&ts_alone);
         const bool ok = harq->processedSegments == harq->C;
         if (ok != ok_together[k] || (ok && memcmp(harq->b, b_together + k * max_tb_bytes, tb_bytes)))

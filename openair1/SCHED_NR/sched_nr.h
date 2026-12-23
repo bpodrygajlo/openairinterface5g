@@ -6,6 +6,7 @@
 #define __openair_SCHED_NR_DEFS_H__
 
 #include "PHY/defs_gNB.h"
+#include "common/utils/scratch_buf.h"
 #include "PHY/NR_TRANSPORT/nr_dci.h"
 #include "phy_frame_config_nr.h"
 
@@ -32,6 +33,41 @@ void trace_dl_output_signal(const PHY_VARS_gNB *gNB, int frame, int slot);
 void nr_save_ul_tti_req(PHY_VARS_gNB *gNB, nfapi_nr_ul_tti_request_t *UL_tti_req);
 /* Fills the indications for UL slot frame_rx.slot_rx. The caller sets each indication's PDU list, with room for
  * MAX_NUM_NR_UCI_PDUS (UCI), MAX_UL_PDUS_PER_SLOT (CRC, RX data), and MAX_NUM_NR_SRS_PDUS (SRS, SRS ToA) entries. */
+/// Reception of an UL slot, in three steps. Neither of the first two waits: done is called at the end, by the last task,
+/// possibly before they return.
+/// 1. nr_ul_slot_control_start(): noise measurement, PUCCH and SRS. One slot at a time, in order.
+/// 2. nr_ul_slot_pusch_start(): PUSCH demodulation and decoding. In any order, slots can be processed in parallel, each
+///    with its nr_pusch_buffers_t.
+/// 3. nr_ul_slot_end(): indications to the MAC and statistics. One slot at a time, in order.
+/// The frequency domain signal and the indications are used until the end of the third one.
+typedef struct nr_ul_slot_s nr_ul_slot_t;
+nr_ul_slot_t *new_nr_ul_slot(void);
+void free_nr_ul_slot(nr_ul_slot_t *ul);
+
+/// Only used in the second step. Zero initialized.
+typedef struct {
+  scratch_buf_t groups;
+  scratch_buf_t llrs;
+  scratch_buf_t code_blocks;
+} nr_pusch_buffers_t;
+void free_nr_pusch_buffers(nr_pusch_buffers_t *buffers);
+
+void nr_ul_slot_control_start(nr_ul_slot_t *ul,
+                              PHY_VARS_gNB *gNB,
+                              int frame_rx,
+                              int slot_rx,
+                              nfapi_nr_uci_indication_t *uci_ind,
+                              nfapi_nr_crc_indication_t *crc_ind,
+                              nfapi_nr_rx_data_indication_t *rx_ind,
+                              nfapi_nr_srs_indication_t *srs_ind,
+                              nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext,
+                              void (*done)(void *done_arg),
+                              void *done_arg);
+void nr_ul_slot_pusch_start(nr_ul_slot_t *ul, nr_pusch_buffers_t *buffers, void (*done)(void *done_arg), void *done_arg);
+/// Returns the number of PUSCH without signal
+int nr_ul_slot_end(nr_ul_slot_t *ul);
+
+/// The three steps, waiting for their end: not from the thread pool
 int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
                                  int frame_rx,
                                  int slot_rx,

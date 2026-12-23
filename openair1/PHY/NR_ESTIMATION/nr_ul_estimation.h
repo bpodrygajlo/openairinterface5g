@@ -11,35 +11,47 @@
  * @{
  */
 
-/*!
-\brief This function performs channel estimation including frequency interpolation
-\param gNB Pointer to gNB PHY variables
-\param Ns slot number (0..19)
-\param p
-\param symbol symbol within slot
-\param pusch_vars lower-phy PUSCH info
-\param ul_ch_estimates where to write the channel estimates of this symbol, [layer * nb_rx + rx][re], ofdm_symbol_size REs
-\param bwp_start_subcarrier first allocated subcarrier
-\param pusch_pdu
-\param max_ch maximum value of estimated channel
-\param nvar
-*/
+/// Pilots of a DMRS symbol and layer, with margin for SIMD
+#define NR_PUSCH_PILOT_SIZE 3280
 
-int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
-                                unsigned char Ns,
-                                int nl,
-                                unsigned short p,
-                                uint8_t lp,
-                                unsigned char symbol,
-                                NR_gNB_PUSCH *pusch_vars,
-                                c16_t **ul_ch_estimates,
-                                uint16_t ant_port_start,
-                                unsigned short bwp_start_subcarrier,
-                                const nfapi_nr_pusch_pdu_t *pusch_pdu,
-                                int *max_ch,
-                                uint32_t *nvar,
-                                c16_t *pusch_dmrs_slot_mem,
-                                c16_t *pusch_ch_est_dmrs_pos_slot_mem);
+typedef struct {
+  int max_ch;
+  int nest_count;
+  uint64_t noise_amp2;
+  delay_t delay;
+} nr_pusch_chest_result_t;
+
+/// PUSCH channel estimation including frequency interpolation, in items that can run in parallel: first
+/// num_dmrs * num_layers times nr_pusch_chest_pilots(), then num_dmrs * num_layers * num_streams times
+/// nr_pusch_chest_antenna(), with this structure as argument. nr_pusch_chest_end() after all of them.
+typedef struct {
+  PHY_VARS_gNB *gNB;
+  /// layers of all the UEs of a MU-MIMO group
+  const nfapi_nr_pusch_pdu_t *pdu;
+  int slot;
+  int ant_port_start;
+  int num_dmrs;
+  int num_layers;
+  int num_streams;
+  /// num_dmrs symbols of the slot
+  uint8_t dmrs_symbol[NR_SYMBOLS_PER_SLOT];
+  /// DMRS port of each layer
+  uint8_t port[NR_MAX_NB_LAYERS];
+  /// output, [layer * num_streams + stream][re], ofdm_symbol_size REs per DMRS symbol
+  c16_t **ul_ch_estimates;
+  /// [num_dmrs * num_layers], 32 bytes aligned
+  c16_t (*pilots)[NR_PUSCH_PILOT_SIZE];
+  /// [num_dmrs * num_layers * num_streams]
+  nr_pusch_chest_result_t *results;
+  /// slot grids for the data recording with T
+  c16_t *dmrs_trace;
+  c16_t *ch_est_trace;
+} nr_pusch_chest_t;
+
+void nr_pusch_chest_pilots(void *chest, int item);
+void nr_pusch_chest_antenna(void *chest, int item);
+/// Maximum amplitude of the estimates, noise variance and delay
+void nr_pusch_chest_end(const nr_pusch_chest_t *chest, int *max_ch, uint32_t *nvar, delay_t *delay);
 
 void dump_nr_I0_stats(FILE *fd,PHY_VARS_gNB *gNB);
 

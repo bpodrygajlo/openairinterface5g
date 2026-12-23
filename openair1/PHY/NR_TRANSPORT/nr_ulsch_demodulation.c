@@ -25,8 +25,6 @@
 #include <sys/time.h>
 #include "openair1/SCHED_NR/sched_nr.h"
 
-#define NR_MAX_PUSCH_CTX_STACK_BYTES (4 * 1024 * 1024) // channel estimates and compensated symbols of a group
-
 #if T_TRACER
 static void copy_c16_data_to_slot_memory(c16_t *src, c16_t *dst_slot, int nb_re_pusch, int symbol)
 {
@@ -499,49 +497,79 @@ static nr_uci_mapping_t init_nr_uci_pusch_demux(const nfapi_nr_pusch_pdu_t *pusc
   return map;
 }
 
-typedef struct puschSymbolProc_s {
+/// Reception of the PUSCH of a group of UEs on the same RBs. The buffers are in the memory given to
+/// nr_rx_pusch_group_init(), except the LLRs.
+struct nr_pusch_rx_s {
   PHY_VARS_gNB *gNB;
-  NR_DL_FRAME_PARMS *frame_parms;
-  const nfapi_nr_pusch_pdu_t *rel15_ul;
-  // processing context of the group, local to nr_rx_pusch_group_tp()
-  c16_t **ul_ch_estimates;
-  c16_t **rxdataF_comp;
-  const int16_t *ul_valid_re_per_slot;
-  const int (*llr_offset)[NR_SYMBOLS_PER_SLOT]; // per UE of the group
-  int16_t log2_maxh;
-  nr_uci_mapping_t *map_uci;
+  int frame;
   int slot;
-  int startSymbol;
-  int numSymbols;
-  uint32_t nvar;
-  uint16_t ptrs_symb_pos;
-  c16_t *ptrs_cpe;
-  int beam_nb;
-  // TODO: Remove assumption of contiguous ports after DAS is properly handled in beamforming
-  uint16_t ant_port_start;
-  task_ans_t *ans;
-  c16_t *pusch_ch_est_dmrs_interpl_slot_mem;
-  c16_t *rxFext_slot_mem;
-  uint8_t group_size;
-  const nfapi_nr_pusch_pdu_t **rel15_ul_group;
-  NR_gNB_PUSCH **pusch_vars_group;
-  // scrambling sequence of each UE, bits in 32-bit words, in the gold_cache() of the thread running nr_rx_pusch_group_tp()
-  const uint32_t **scrambling_gold;
-  int *layer_offsets;
-  int layers_attenuation;
-} puschSymbolProc_t;
+  /// NULL: all in the calling thread
+  tpool_t *tpool;
+  void (*done)(void *done_arg);
+  void *done_arg;
 
-/* n LLRs from the slot LLR buffer (a stack array of phy_procedures_gNB_uespec_RX()), 64 bytes aligned */
-static int16_t *pusch_llr_slice(PHY_VARS_gNB *gNB, int n)
+  int group_size;
+  NR_gNB_PUSCH *pusch_vars[NR_MAX_NB_LAYERS];
+  const nfapi_nr_pusch_pdu_t *pdus[NR_MAX_NB_LAYERS];
+  uint32_t *ret_unav_res[NR_MAX_NB_LAYERS];
+  int layer_offset[NR_MAX_NB_LAYERS];
+  /// all the layers of the group
+  nfapi_nr_pusch_pdu_t joint_pdu;
+  // TODO: Remove assumption of contiguous ports after DAS is properly handled in beamforming
+  int ant_port_start;
+  int num_streams;
+  int num_layers;
+  uint8_t mod_orders[NR_MAX_NB_LAYERS];
+  uint8_t max_qam;
+  bool mixed_qam;
+  /// estimated noise power per PRB of each RX antenna
+  const unsigned int *n0_subband_power;
+
+  parallel_step_t step;
+  nr_pusch_chest_t chest;
+  /// per layer and RX stream, one row of ofdm_symbol_size per DMRS symbol (get_dmrs_row())
+  c16_t *ul_ch_estimates[NR_MAX_NB_LAYERS * NR_MAX_PUSCH_STREAMS];
+  /// compensated symbols per layer
+  c16_t *rxdataF_comp[NR_MAX_NB_LAYERS];
+  int max_ch;
+  uint32_t nvar;
+  int avg[NR_MAX_NB_LAYERS][NR_MAX_PUSCH_STREAMS];
+  int16_t log2_maxh;
+  nr_ptrs_info_t ptrs_info;
+  c16_t cpe[NR_SYMBOLS_PER_SLOT];
+  uint32_t unav_res;
+  /// REs left per symbol after DMRS/PTRS extraction
+  int16_t ul_valid_re_per_slot[NR_SYMBOLS_PER_SLOT];
+  /// offset of the LLRs of each symbol, per UE: the UEs of a group can have different modulation orders
+  int llr_offset[NR_MAX_NB_LAYERS][NR_SYMBOLS_PER_SLOT];
+  nr_uci_mapping_t map_uci[NR_MAX_NB_LAYERS];
+  /// scrambling sequence of each UE, bits in 32-bit words
+  uint32_t *scrambling_gold[NR_MAX_NB_LAYERS];
+
+  int16_t *llrs;
+  int llr_size;
+  int llr_used;
+
+  /// slot grids for the data recording with T
+  c16_t *dmrs_trace;
+  c16_t *ch_est_trace;
+  c16_t *ch_est_interp_trace;
+  c16_t *rx_trace;
+
+  nr_pusch_rx_meas_t meas;
+};
+
+/* n LLRs from the LLR buffer of the group, 64 bytes aligned */
+static int16_t *pusch_llr_slice(nr_pusch_rx_t *rx, int n)
 {
   n = ceil_mod(n, 32);
-  AssertFatal(gNB->pusch_llr_pool_used + n <= gNB->pusch_llr_pool_size,
-              "PUSCH LLR pool too small: %d used, %d more, size %d\n",
-              gNB->pusch_llr_pool_used,
+  AssertFatal(rx->llr_used + n <= rx->llr_size,
+              "PUSCH LLR buffer too small: %d used, %d more, size %d\n",
+              rx->llr_used,
               n,
-              gNB->pusch_llr_pool_size);
-  int16_t *p = gNB->pusch_llr_pool + gNB->pusch_llr_pool_used;
-  gNB->pusch_llr_pool_used += n;
+              rx->llr_size);
+  int16_t *p = rx->llrs + rx->llr_used;
+  rx->llr_used += n;
   return p;
 }
 
@@ -558,12 +586,12 @@ static inline void unscramble_helper(const int16_t *llr_in, const int16_t *seq, 
     llr_out[i] = llr_in[i] * seq[i];
 }
 
-static void symbol_unscrambling_demux(puschSymbolProc_t *rdata, int ue_idx, int s, int size, int16_t llr_in[size])
+static void symbol_unscrambling_demux(const nr_pusch_rx_t *rdata, int ue_idx, int s, int size, int16_t llr_in[size])
 {
-  const nfapi_nr_pusch_pdu_t *rel15_ul = rdata->rel15_ul_group[ue_idx];
+  const nfapi_nr_pusch_pdu_t *rel15_ul = rdata->pdus[ue_idx];
   const nr_uci_mapping_t *map_uci = &rdata->map_uci[ue_idx];
   const int16_t *ul_valid_re_per_slot = rdata->ul_valid_re_per_slot;
-  NR_gNB_PUSCH *ue_pusch_vars = rdata->pusch_vars_group[ue_idx];
+  NR_gNB_PUSCH *ue_pusch_vars = rdata->pusch_vars[ue_idx];
   const rate_match_info_uci_t *uci_info = &ue_pusch_vars->uci_info;
   uint32_t bits_per_re = rel15_ul->nrOfLayers * rel15_ul->qam_mod_order;
   // scrambling sequence of this symbol, +1 or -1 per LLR
@@ -661,78 +689,65 @@ static void symbol_unscrambling_demux(puschSymbolProc_t *rdata, int ue_idx, int 
   }
 }
 
-static void nr_pusch_symbol_processing(void *arg)
+static void nr_pusch_symbol_processing(void *arg, int item)
 {
-  puschSymbolProc_t *rdata=(puschSymbolProc_t*)arg;
-  PHY_VARS_gNB *gNB = rdata->gNB;
-  NR_DL_FRAME_PARMS *frame_parms = rdata->frame_parms;
-  const nfapi_nr_pusch_pdu_t *rel15_ul = rdata->rel15_ul;
-  int slot = rdata->slot;
-  for (int symbol = rdata->startSymbol; symbol < rdata->startSymbol + rdata->numSymbols; symbol++) {
-    const int nb_re_pusch = rdata->ul_valid_re_per_slot[symbol];
-    if (nb_re_pusch == 0)
-      continue;
-    int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
-    int buffer_length = ceil_mod(nb_re_pusch, 16);
+  nr_pusch_rx_t *rx = arg;
+  PHY_VARS_gNB *gNB = rx->gNB;
+  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+  const nfapi_nr_pusch_pdu_t *rel15_ul = &rx->joint_pdu;
+  const int symbol = rel15_ul->start_symbol_index + item;
+  const int nb_re_pusch = rx->ul_valid_re_per_slot[symbol];
+  if (nb_re_pusch == 0)
+    return;
+  const int soffset = (rx->slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
+  const int buffer_length = ceil_mod(nb_re_pusch, 16);
 
-    uint8_t mod_orders[NR_MAX_NB_LAYERS];
-    uint8_t max_qam_order = 0;
-    int l_idx = 0;
-    for (int u = 0; u < rdata->group_size; u++) {
-      for (int l = 0; l < rdata->rel15_ul_group[u]->nrOfLayers; l++) {
-        mod_orders[l_idx] = rdata->rel15_ul_group[u]->qam_mod_order;
-        max_qam_order = max(max_qam_order, mod_orders[l_idx]);
-        l_idx++;
-      }
+  int16_t llrs[rx->num_layers][ceil_mod(buffer_length * rx->max_qam, 64)] __attribute__((aligned(32)));
+  int16_t *llrss[rx->num_layers];
+  for (int l = 0; l < rx->num_layers; l++)
+    llrss[l] = llrs[l];
+  const int layers_attenuation = log2_approx(rx->max_ch >> 11);
+
+  inner_rx(gNB,
+           rx->slot,
+           frame_parms,
+           rx->ul_ch_estimates,
+           rx->rxdataF_comp,
+           nb_re_pusch,
+           rx->log2_maxh,
+           rel15_ul,
+           gNB->common_vars.rxdataF + rx->ant_port_start,
+           llrss,
+           soffset,
+           symbol,
+           rx->log2_maxh + layers_attenuation,
+           rx->nvar,
+           rx->ptrs_info.ptrs_symbols,
+           rx->cpe[symbol],
+           rx->rx_trace,
+           rx->ch_est_interp_trace,
+           rx->mod_orders);
+
+  for (int u = 0; u < rx->group_size; u++) {
+    // layer de-mapping
+    const int ue_layers = rx->pdus[u]->nrOfLayers;
+    const int qam = rx->pdus[u]->qam_mod_order;
+    const int size = ue_layers * buffer_length * qam;
+    int16_t *llr_ptr;
+    int16_t llr_buf[size]; // only needed for multi-layer
+    const int layer_off = rx->layer_offset[u];
+
+    // demapping: bring elements into order such that unscrambling is a linear operation
+    // e.g., from "RE0-l0, RE1-l0, ..., REn-l0, RE0-l1, ..." to "RE0-l0, Re0-l1, RE1-l0, ..."
+    // Each REn-ln = q LLRs (q = QAM order {2,4,6,8}, one LLR/bit).
+    if (ue_layers == 1) {
+      llr_ptr = llrss[layer_off]; // zero-copy
+    } else {
+      llr_ptr = llr_buf;
+      nr_layer_demapping(ue_layers, qam, nb_re_pusch, &llrss[layer_off], llr_ptr);
     }
-    int16_t llrs[rel15_ul->nrOfLayers][ceil_mod(buffer_length * max_qam_order, 64)] __attribute__((aligned(32)));
-    int16_t *llrss[rel15_ul->nrOfLayers];
-    for (int l = 0; l < rel15_ul->nrOfLayers; l++)
-      llrss[l] = llrs[l];
-
-    inner_rx(gNB,
-             slot,
-             frame_parms,
-             rdata->ul_ch_estimates,
-             rdata->rxdataF_comp,
-             nb_re_pusch,
-             rdata->log2_maxh,
-             rel15_ul,
-             gNB->common_vars.rxdataF + rdata->ant_port_start,
-             llrss,
-             soffset,
-             symbol,
-             rdata->log2_maxh + rdata->layers_attenuation,
-             rdata->nvar,
-             rdata->ptrs_symb_pos,
-             rdata->ptrs_cpe[symbol],
-             rdata->rxFext_slot_mem,
-             rdata->pusch_ch_est_dmrs_interpl_slot_mem,
-             mod_orders);
-
-    for (int u = 0; u < rdata->group_size; u++) {
-      // layer de-mapping
-      const int ue_layers = rdata->rel15_ul_group[u]->nrOfLayers;
-      const int qam = rdata->rel15_ul_group[u]->qam_mod_order;
-      const int size = ue_layers * buffer_length * qam;
-      int16_t *llr_ptr;
-      int16_t llr_buf[size];  // only needed for multi-layer
-      const int layer_off = rdata->layer_offsets[u];
-
-      // demapping: bring elements into order such that unscrambling is a linear operation
-      // e.g., from "RE0-l0, RE1-l0, ..., REn-l0, RE0-l1, ..." to "RE0-l0, Re0-l1, RE1-l0, ..."
-      // Each REn-ln = q LLRs (q = QAM order {2,4,6,8}, one LLR/bit).
-      if (ue_layers == 1) {
-        llr_ptr = llrss[layer_off];  // zero-copy
-      } else {
-        llr_ptr = llr_buf;
-        nr_layer_demapping(ue_layers, qam, nb_re_pusch, &llrss[layer_off], llr_ptr);
-      }
-      symbol_unscrambling_demux(rdata, u, symbol, size, llr_ptr);
-    }
+    symbol_unscrambling_demux(rx, u, symbol, size, llr_ptr);
   }
-  // Task running in // completed
-  completed_task_ans(rdata->ans);
 }
 
 static uint32_t average_u32(const uint32_t *x, uint16_t size)
@@ -839,180 +854,226 @@ int nr_get_pusch_llr_size(const nfapi_nr_pusch_pdu_t *p)
   return bits + ack_bits + 4 * 32; // alignment of the data, ACK and two CSI slices
 }
 
-int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
-                         NR_gNB_PUSCH **pusch_vars_group,
-                         const nfapi_nr_pusch_pdu_t **rel15_ul_group,
-                         uint32_t **ret_unav_res_group,
-                         uint8_t group_size,
-                         uint32_t frame,
-                         uint8_t slot)
+/// Places the buffers of the group at mem, 64 bytes aligned (NULL: only for the size). Returns the size.
+static size_t place_buffers(nr_pusch_rx_t *rx, uint8_t *mem)
 {
-  // This is a reference pdu since all the UEs in the group have same resource related parameters.
-  const nfapi_nr_pusch_pdu_t *rel15_ul_ref = rel15_ul_group[0];
-  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
-  const nfapi_nr_spatial_stream_index_t *p = &rel15_ul_ref->param_v4;
-  uint16_t ant_port_start = get_first_ant_idx(gNB->enable_analog_das,
-                                              frame_parms->nb_antennas_tx / gNB->common_vars.num_beams_period,
-                                              rel15_ul_ref->beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
-                                              p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0);
-
-  uint32_t bwp_start_subcarrier = (rel15_ul_ref->rb_start + rel15_ul_ref->bwp_start) * NR_NB_SC_PER_RB;
-  LOG_D(PHY,
-        "pusch %d.%d : bwp_start_subcarrier %d, rb_start %d\n",
-        frame,
-        slot,
-        bwp_start_subcarrier,
-        rel15_ul_ref->rb_start);
-  LOG_D(PHY, "pusch %d.%d : ul_dmrs_symb_pos %x\n", frame, slot, rel15_ul_ref->ul_dmrs_symb_pos);
-
-  // Memories to store data for data recording
-  int buffer_length_slot = rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * NR_SYMBOLS_PER_SLOT;
-  // data recording application supports only a single layer.
-  // nb_rx_ant (= frame_parms->nb_antennas_rx) is limited to 1 for data recording application.
-  // int nb_layer (= rel15_ul->nrOfLayers) is limited to 1 for data recording application.
-
-  // Initialize memory for DMRS signals
-  c16_t pusch_dmrs_slot_mem[1 * buffer_length_slot] __attribute__((aligned(64)));
-  // Initialize memory for channel estimates based on DMRS positions
-  c16_t pusch_ch_est_dmrs_pos_slot_mem[buffer_length_slot * 1 * 1] __attribute__((aligned(64)));
-  // memory to store slot grid with channel coefficients based on DMRS positions after interpolation
-  c16_t pusch_ch_est_dmrs_interpl_slot_mem[buffer_length_slot * 1 * 1] __attribute__((aligned(64)));
-  // memory to store extracted data including PUSCH + DMRS
-  c16_t rxFext_slot_mem[1 * buffer_length_slot] __attribute__((aligned(64)));
-
+  const NR_DL_FRAME_PARMS *fp = &rx->gNB->frame_parms;
+  const nfapi_nr_pusch_pdu_t *pdu = rx->pdus[0];
+  nr_pusch_chest_t *c = &rx->chest;
+  size_t used = 0;
+#define PLACE(pTR, nUM)                                      \
+  do {                                                       \
+    pTR = (void *)((uintptr_t)mem + used);                   \
+    used += ceil_mod((size_t)(nUM) * sizeof(*(pTR)), 64);    \
+  } while (0)
+  const int ch_est_size = fp->ofdm_symbol_size * max(c->num_dmrs, 1);
+  for (int i = 0; i < rx->num_layers * rx->num_streams; i++)
+    PLACE(rx->ul_ch_estimates[i], ch_est_size);
+  const int comp_size = ceil_mod(pdu->rb_size * NR_NB_SC_PER_RB, 16) * fp->symbols_per_slot;
+  for (int i = 0; i < rx->num_layers; i++)
+    PLACE(rx->rxdataF_comp[i], comp_size);
+  PLACE(c->pilots, c->num_dmrs * rx->num_layers);
+  PLACE(c->results, c->num_dmrs * rx->num_layers * rx->num_streams);
+  for (int u = 0; u < rx->group_size; u++) {
+    const nfapi_nr_pusch_pdu_t *p = rx->pdus[u];
+    const int max_bits = p->rb_size * NR_NB_SC_PER_RB * p->nr_of_symbols * p->qam_mod_order * p->nrOfLayers;
+    PLACE(rx->scrambling_gold[u], (max_bits + 31) / 32);
+  }
 #if T_TRACER
-  // Initialize memory for DMRS signals
-  if (T_ACTIVE(T_GNB_PHY_UL_FD_DMRS))
-    memset(pusch_dmrs_slot_mem, 0, sizeof(c16_t) * 1 * buffer_length_slot);
-
-  // Initialize memory for channel estimates based on DMRS positions
-  if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_POS))
-    memset(pusch_ch_est_dmrs_pos_slot_mem, 0, sizeof(c16_t) * buffer_length_slot * 1 * 1);
-
-  // memory to store slot grid with channel coefficients based on DMRS positions after interpolation
-  if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_INTERPL))
-    memset(pusch_ch_est_dmrs_interpl_slot_mem, 0, sizeof(c16_t) * buffer_length_slot * 1 * 1);
-
-  // memory to store extracted data including PUSCH + DMRS
-  if (T_ACTIVE(T_GNB_PHY_UL_FD_PUSCH_IQ))
-    memset(rxFext_slot_mem, 0, sizeof(c16_t) * buffer_length_slot * 1 * 1);
+  // data recording application supports only a single layer and RX antenna
+  const int trace_size = pdu->rb_size * NR_NB_SC_PER_RB * NR_SYMBOLS_PER_SLOT;
+  PLACE(rx->dmrs_trace, trace_size);
+  PLACE(rx->ch_est_trace, trace_size);
+  PLACE(rx->ch_est_interp_trace, trace_size);
+  PLACE(rx->rx_trace, trace_size);
 #endif
+#undef PLACE
+  return used;
+}
+
+nr_pusch_rx_t *new_nr_pusch_rx(int num)
+{
+  return malloc_or_fail(num * sizeof(nr_pusch_rx_t));
+}
+
+nr_pusch_rx_t *nr_pusch_rx_at(nr_pusch_rx_t *rx, int idx)
+{
+  return rx + idx;
+}
+
+const nr_pusch_rx_meas_t *nr_pusch_rx_get_meas(const nr_pusch_rx_t *rx)
+{
+  return &rx->meas;
+}
+
+size_t nr_rx_pusch_group_init(nr_pusch_rx_t *rx,
+                              PHY_VARS_gNB *gNB,
+                              NR_gNB_PUSCH **pusch_vars_group,
+                              const nfapi_nr_pusch_pdu_t **rel15_ul_group,
+                              uint32_t **ret_unav_res_group,
+                              int group_size,
+                              int frame,
+                              int slot)
+{
+  memset(rx, 0, sizeof(*rx));
+  rx->gNB = gNB;
+  rx->frame = frame;
+  rx->slot = slot;
+  rx->group_size = group_size;
+  const nfapi_nr_pusch_pdu_t *ref = rel15_ul_group[0];
+  const nfapi_nr_spatial_stream_index_t *p4 = &ref->param_v4;
+  rx->num_streams = p4->numSpatialStreamIndices;
+  AssertFatal(rx->num_streams <= NR_MAX_PUSCH_STREAMS, "%d RX streams > %d\n", rx->num_streams, NR_MAX_PUSCH_STREAMS);
+  rx->ant_port_start = get_first_ant_idx(gNB->enable_analog_das,
+                                         gNB->frame_parms.nb_antennas_tx / gNB->common_vars.num_beams_period,
+                                         ref->beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
+                                         p4->numSpatialStreamIndices > 0 ? p4->spatialStreamIndices[0] : 0);
 
   // Create a virtual multi layer pdu by accumulating the layers over UEs in the group and storing dmrs ports for joint processing
+  nr_pusch_chest_t *c = &rx->chest;
   uint32_t combined_dmrs_ports = 0;
-  int total_layers = 0;
-  int layer_offset[group_size];
   for (int u = 0; u < group_size; u++) {
     const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
+    rx->pusch_vars[u] = pusch_vars_group[u];
+    rx->pdus[u] = p;
+    rx->ret_unav_res[u] = ret_unav_res_group[u];
     combined_dmrs_ports |= p->dmrs_ports;
-    layer_offset[u] = total_layers;
-    total_layers += rel15_ul_group[u]->nrOfLayers;
-  }
-  AssertFatal(total_layers <= NR_MAX_NB_LAYERS,
-              "MU-MIMO group total_layers=%d > NR_MAX_NB_LAYERS=%d\n",
-              total_layers,
-              NR_MAX_NB_LAYERS);
-
-  nfapi_nr_pusch_pdu_t joint_pdu = *rel15_ul_ref;
-  joint_pdu.nrOfLayers = total_layers;
-  joint_pdu.dmrs_ports = combined_dmrs_ports;
-
-  NR_gNB_PUSCH *joint_pv = pusch_vars_group[0];
-  const uint8_t num_sp_streams = rel15_ul_ref->param_v4.numSpatialStreamIndices;
-
-  // Processing context of the group, used only during this call
-  // channel estimates per layer and RX stream, one row of ofdm_symbol_size per DMRS symbol (get_dmrs_row())
-  const uint32_t dmrs_symb_pos = rel15_ul_ref->ul_dmrs_symb_pos;
-  const int nb_dmrs_symb = max(count_bits(&dmrs_symb_pos, 1), 1);
-  const int ch_est_size = frame_parms->ofdm_symbol_size * nb_dmrs_symb;
-  // compensated symbols per layer
-  const int comp_size = ceil_mod(rel15_ul_ref->rb_size * NR_NB_SC_PER_RB, 16) * frame_parms->symbols_per_slot;
-  const uint64_t ctx_bytes = sizeof(c16_t) * ((uint64_t)total_layers * num_sp_streams * ch_est_size + total_layers * comp_size);
-  AssertFatal(ctx_bytes <= NR_MAX_PUSCH_CTX_STACK_BYTES,
-              "PUSCH processing context %" PRIu64 " bytes exceeds %d MB: %d layers, %d RX streams\n",
-              ctx_bytes,
-              NR_MAX_PUSCH_CTX_STACK_BYTES >> 20,
-              total_layers,
-              num_sp_streams);
-  c16_t ch_est_mem[total_layers * num_sp_streams][ch_est_size] __attribute__((aligned(64)));
-  c16_t *ul_ch_estimates[total_layers * num_sp_streams];
-  for (int i = 0; i < total_layers * num_sp_streams; i++)
-    ul_ch_estimates[i] = ch_est_mem[i];
-  c16_t comp_mem[total_layers][comp_size] __attribute__((aligned(64)));
-  c16_t *rxdataF_comp[total_layers];
-  for (int i = 0; i < total_layers; i++)
-    rxdataF_comp[i] = comp_mem[i];
-  // REs left per symbol after DMRS/PTRS extraction
-  int16_t ul_valid_re_per_slot[NR_SYMBOLS_PER_SLOT] = {0};
-  // offset of the LLRs of each symbol, per UE: the UEs of a group can have different modulation orders
-  int llr_offset[NR_MAX_NB_LAYERS][NR_SYMBOLS_PER_SLOT] = {0};
-  uint8_t group_max_qam = 0;
-  bool group_mixed_qam = false;
-  for (int u = 0; u < group_size; u++) {
-    if (rel15_ul_group[u]->qam_mod_order > group_max_qam)
-      group_max_qam = rel15_ul_group[u]->qam_mod_order;
-    group_mixed_qam |= rel15_ul_group[u]->qam_mod_order != rel15_ul_ref->qam_mod_order;
-  }
-
-  LOG_D(PHY,
-        "%4u.%u MU-MIMO joint RX: %d UEs, %d total layers, rb_start=%u rb_size=%u max qam=%u\n",
-        frame,
-        slot,
-        group_size,
-        total_layers,
-        rel15_ul_ref->rb_start,
-        rel15_ul_ref->rb_size,
-        group_max_qam);
-
-  //----------------------------------------------------------
-  //------------------- Channel estimation -------------------
-  //----------------------------------------------------------
-  start_meas(&gNB->ulsch_channel_estimation_stats);
-  int max_ch = 0;
-  uint32_t nvar = 0;
-  int end_symbol = rel15_ul_ref->start_symbol_index + rel15_ul_ref->nr_of_symbols;
-  uint8_t dmrs_symb_idx = 0;
-  for (uint8_t symbol = rel15_ul_ref->start_symbol_index; symbol < end_symbol; symbol++) {
-    uint8_t dmrs_symbol_flag = (rel15_ul_ref->ul_dmrs_symb_pos >> symbol) & 0x01;
-    LOG_D(PHY, "symbol %d, dmrs_symbol_flag :%d\n", symbol, dmrs_symbol_flag);
-    if (dmrs_symbol_flag == 1) {
-      const int row = get_dmrs_row(rel15_ul_ref->ul_dmrs_symb_pos, symbol) * frame_parms->ofdm_symbol_size;
-      c16_t *ch_row[total_layers * num_sp_streams];
-      for (int i = 0; i < total_layers * num_sp_streams; i++)
-        ch_row[i] = ul_ch_estimates[i] + row;
-      for (int u = 0; u < group_size; u++) {
-        const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
-        for (int nl = 0; nl < p->nrOfLayers; nl++) {
-          int global_layer = layer_offset[u] + nl;
-          uint32_t nvar_tmp = 0;
-          nr_pusch_channel_estimation(gNB,
-                                      slot,
-                                      global_layer,
-                                      get_dmrs_port(nl, p->dmrs_ports),
-                                      dmrs_symb_idx,
-                                      symbol,
-                                      joint_pv,
-                                      ch_row,
-                                      ant_port_start,
-                                      bwp_start_subcarrier,
-                                      &joint_pdu,
-                                      &max_ch,
-                                      &nvar_tmp,
-                                      pusch_dmrs_slot_mem,
-                                      pusch_ch_est_dmrs_pos_slot_mem);
-          nvar += nvar_tmp;
-        }
-      }
-      dmrs_symb_idx++;
+    rx->layer_offset[u] = rx->num_layers;
+    AssertFatal(rx->num_layers + p->nrOfLayers <= NR_MAX_NB_LAYERS,
+                "MU-MIMO group: %d layers > NR_MAX_NB_LAYERS=%d\n",
+                rx->num_layers + p->nrOfLayers,
+                NR_MAX_NB_LAYERS);
+    for (int nl = 0; nl < p->nrOfLayers; nl++) {
+      c->port[rx->num_layers] = get_dmrs_port(nl, p->dmrs_ports);
+      rx->mod_orders[rx->num_layers++] = p->qam_mod_order;
     }
+    rx->max_qam = max(rx->max_qam, p->qam_mod_order);
+    rx->mixed_qam |= p->qam_mod_order != ref->qam_mod_order;
   }
+  rx->joint_pdu = *ref;
+  rx->joint_pdu.nrOfLayers = rx->num_layers;
+  rx->joint_pdu.dmrs_ports = combined_dmrs_ports;
+
+  c->gNB = gNB;
+  c->pdu = &rx->joint_pdu;
+  c->slot = slot;
+  c->ant_port_start = rx->ant_port_start;
+  c->num_layers = rx->num_layers;
+  c->num_streams = rx->num_streams;
+  c->ul_ch_estimates = rx->ul_ch_estimates;
+  for (int symbol = ref->start_symbol_index; symbol < ref->start_symbol_index + ref->nr_of_symbols; symbol++) {
+    if (IS_BIT_SET(ref->ul_dmrs_symb_pos, symbol))
+      c->dmrs_symbol[c->num_dmrs++] = symbol;
+  }
+  return place_buffers(rx, NULL);
+}
+
+int nr_rx_pusch_group_num_re(const nr_pusch_rx_t *rx)
+{
+  return rx->joint_pdu.rb_size * NR_NB_SC_PER_RB * rx->joint_pdu.nr_of_symbols * rx->num_layers;
+}
+
+static void pusch_group_pilots_generated(void *arg);
+static void pusch_group_antennas_estimated(void *arg);
+static void pusch_group_estimated(void *arg);
+static void pusch_group_demodulated(void *arg);
+
+void nr_rx_pusch_group_start(nr_pusch_rx_t *rx,
+                             tpool_t *tpool,
+                             void *mem,
+                             int16_t *llrs,
+                             int llr_size,
+                             const unsigned int *n0_subband_power,
+                             void (*done)(void *done_arg),
+                             void *done_arg)
+{
+  rx->tpool = tpool;
+  rx->done = done;
+  rx->done_arg = done_arg;
+  rx->llrs = llrs;
+  rx->llr_size = llr_size;
+  rx->n0_subband_power = n0_subband_power;
+  place_buffers(rx, mem);
+  nr_pusch_chest_t *c = &rx->chest;
+  c->dmrs_trace = rx->dmrs_trace;
+  c->ch_est_trace = rx->ch_est_trace;
+
+  const nfapi_nr_pusch_pdu_t *pdu = &rx->joint_pdu;
+  LOG_D(PHY,
+        "%4u.%u PUSCH joint RX: %d UEs, %d total layers, rb_start=%u rb_size=%u max qam=%u, ul_dmrs_symb_pos %x\n",
+        rx->frame,
+        rx->slot,
+        rx->group_size,
+        rx->num_layers,
+        pdu->rb_start,
+        pdu->rb_size,
+        rx->max_qam,
+        pdu->ul_dmrs_symb_pos);
+
+#if T_TRACER
+  const size_t trace_bytes = pdu->rb_size * NR_NB_SC_PER_RB * NR_SYMBOLS_PER_SLOT * sizeof(c16_t);
+  if (T_ACTIVE(T_GNB_PHY_UL_FD_DMRS))
+    memset(rx->dmrs_trace, 0, trace_bytes);
+  if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_POS))
+    memset(rx->ch_est_trace, 0, trace_bytes);
+  if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_INTERPL))
+    memset(rx->ch_est_interp_trace, 0, trace_bytes);
+  if (T_ACTIVE(T_GNB_PHY_UL_FD_PUSCH_IQ))
+    memset(rx->rx_trace, 0, trace_bytes);
+#endif
+
+  start_single_meas(&rx->meas.total);
+  start_single_meas(&rx->meas.channel_estimation);
+  const int num_pilots = c->num_dmrs * c->num_layers;
+  if (num_pilots == 0) {
+    pusch_group_estimated(rx);
+    return;
+  }
+  const int num_tasks = CEILIDIV(num_pilots * pdu->rb_size * NR_NB_SC_PER_RB, nr_gNB_re_per_task(rx->gNB));
+  parallel_step_start(&rx->step, tpool, num_pilots, num_tasks, nr_pusch_chest_pilots, pusch_group_pilots_generated, c);
+}
+
+static void pusch_group_pilots_generated(void *arg)
+{
+  nr_pusch_chest_t *c = arg;
+  nr_pusch_rx_t *rx = container_of(c, nr_pusch_rx_t, chest);
+  start_single_meas(&rx->meas.antenna_processing);
+  const int num_items = c->num_dmrs * c->num_layers * c->num_streams;
+  int antennas_per_task = rx->gNB->dmrs_num_antennas_per_thread;
+  if (antennas_per_task <= 0)
+    antennas_per_task = CEILIDIV(nr_gNB_re_per_task(rx->gNB), c->pdu->rb_size * NR_NB_SC_PER_RB);
+  const int num_tasks = CEILIDIV(num_items, antennas_per_task);
+  parallel_step_start(&rx->step, rx->tpool, num_items, num_tasks, nr_pusch_chest_antenna, pusch_group_antennas_estimated, c);
+}
+
+static void pusch_group_antennas_estimated(void *arg)
+{
+  nr_pusch_chest_t *c = arg;
+  nr_pusch_rx_t *rx = container_of(c, nr_pusch_rx_t, chest);
+  stop_single_meas(&rx->meas.antenna_processing);
+  nr_pusch_chest_end(c, &rx->max_ch, &rx->nvar, &rx->pusch_vars[0]->delay);
+  pusch_group_estimated(rx);
+}
+
+/// PTRS, received power, scaling, UCI and LLR layout: all that the symbols need
+static void pusch_group_estimated(void *arg)
+{
+  nr_pusch_rx_t *rx = arg;
+  PHY_VARS_gNB *gNB = rx->gNB;
+  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+  // reference: the UEs of the group have the same resources
+  const nfapi_nr_pusch_pdu_t *rel15_ul_ref = rx->pdus[0];
+  NR_gNB_PUSCH *joint_pv = rx->pusch_vars[0];
+  const int slot = rx->slot;
+  const int total_layers = rx->num_layers;
+  const int num_sp_streams = rx->num_streams;
+  const int ant_port_start = rx->ant_port_start;
+  const int end_symbol = rel15_ul_ref->start_symbol_index + rel15_ul_ref->nr_of_symbols;
 
   // PTRS processing.
   const bool is_ptrs = rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS;
-  c16_t cpe[NR_SYMBOLS_PER_SLOT];
   for (uint s = 0; s < NR_SYMBOLS_PER_SLOT; s++)
-    cpe[s] = (c16_t){.r = INT16_MAX}; // zero phase error.
-  nr_ptrs_info_t ptrs_info = {0};
+    rx->cpe[s] = (c16_t){.r = INT16_MAX}; // zero phase error.
   if (is_ptrs) {
     if (rel15_ul_ref->pusch_ptrs.num_ptrs_ports != 1)
       LOG_W(NR_PHY, "Multi-port PTRS not supported, skipping PTRS processing\n");
@@ -1030,25 +1091,23 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                        .nid = rel15_ul_ref->ul_dmrs_scrambling_id,
                        .nscid = rel15_ul_ref->scid,
                        .ofdm_symbol_size = fp->ofdm_symbol_size,
-                       .slot = slot,
+                       .slot = rx->slot,
                        .rnti = rel15_ul_ref->rnti,
                        .chest_per_dmrs = true};
       const int slot_offset = (p.slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * p.ofdm_symbol_size;
-      c16_t *rxdataF = (c16_t *)&gNB->common_vars.rxdataF[ant_port_start][slot_offset];
-      ptrs_info.n_ptrs = nr_ptrs_run(&p, rel15_ul_ref->pusch_ptrs.ptrs_time_density, rxdataF, ul_ch_estimates[0], cpe);
-      ptrs_info.ptrs_symbols = p.ptrs_symb_pos;
+      c16_t *rxdataF = (c16_t *)&gNB->common_vars.rxdataF[rx->ant_port_start][slot_offset];
+      rx->ptrs_info.n_ptrs = nr_ptrs_run(&p, rel15_ul_ref->pusch_ptrs.ptrs_time_density, rxdataF, rx->ul_ch_estimates[0], rx->cpe);
+      rx->ptrs_info.ptrs_symbols = p.ptrs_symb_pos;
     }
   }
-
-  if (dmrs_symb_idx > 0)
-    nvar /= (dmrs_symb_idx * total_layers);
 
   // averaging time domain channel estimates
   // Change to joint processing
   if (gNB->chest_time == 1) {
     AssertFatal(!is_ptrs, "Time domain averaging of DMRS estimates not allowed with PTRS\n");
+    const int nb_dmrs_symb = max(rx->chest.num_dmrs, 1);
     nr_chest_time_domain_avg(frame_parms,
-                             (int32_t **)ul_ch_estimates,
+                             (int32_t **)rx->ul_ch_estimates,
                              nb_dmrs_symb,
                              0,
                              (1 << nb_dmrs_symb) - 1, // one row per DMRS symbol
@@ -1059,13 +1118,6 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
 
   // ULSCH signal and noise power measurements
   // This is same for all the UEs in the group
-  allocCast2D(n0_subband_power,
-              unsigned int,
-              gNB->measurements.n0_subband_power,
-              frame_parms->nb_antennas_rx,
-              frame_parms->N_RB_UL,
-              false);
-
   int start_sc = (rel15_ul_ref->bwp_start + rel15_ul_ref->rb_start) * NR_NB_SC_PER_RB;
   for (int aa_pusch = 0; aa_pusch < num_sp_streams; aa_pusch++) {
     const int aarx = ant_port_start + aa_pusch;
@@ -1083,7 +1135,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     joint_pv->ulsch_power[aa_pusch] += (symb_energy / rel15_ul_ref->nr_of_symbols);
 
     joint_pv->ulsch_noise_power[aa_pusch] +=
-        average_u32(&n0_subband_power[aarx][rel15_ul_ref->bwp_start + rel15_ul_ref->rb_start], rel15_ul_ref->rb_size);
+        average_u32(rx->n0_subband_power + aarx * frame_parms->N_RB_UL + rel15_ul_ref->bwp_start + rel15_ul_ref->rb_start, rel15_ul_ref->rb_size);
 
     LOG_D(NR_PHY,
           "aa %d, bwp_start%d, rb_start %d, rb_size %d: ulsch_power %d, ulsch_noise_power %d\n",
@@ -1094,45 +1146,35 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
           joint_pv->ulsch_power[aa_pusch],
           joint_pv->ulsch_noise_power[aa_pusch]);
   }
-  stop_meas(&gNB->ulsch_channel_estimation_stats);
-
-  start_meas(&gNB->rx_pusch_init_stats);
+  stop_single_meas(&rx->meas.channel_estimation);
+  start_single_meas(&rx->meas.init);
 
   // Calculate number of unavailable resources due to PTRS
   // This is assumed to be same for all the UEs (same PTRS configuration for all UEs)
-  uint32_t unav_res = 0;
-  if (rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
-    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrs_info.ptrs_symbols, rel15_ul_ref->start_symbol_index, rel15_ul_ref->nr_of_symbols);
-    unav_res = ptrs_info.n_ptrs * ptrsSymbPerSlot;
+  if (is_ptrs) {
+    int ptrsSymbPerSlot =
+        get_ptrs_symbols_in_slot(rx->ptrs_info.ptrs_symbols, rel15_ul_ref->start_symbol_index, rel15_ul_ref->nr_of_symbols);
+    rx->unav_res = rx->ptrs_info.n_ptrs * ptrsSymbPerSlot;
   }
 
   // Scrambling initialization
-  int number_dmrs_symbols =
-      count_bits64_with_mask(rel15_ul_ref->ul_dmrs_symb_pos, rel15_ul_ref->start_symbol_index, rel15_ul_ref->nr_of_symbols);
-  int factor = rel15_ul_ref->dmrs_config_type == pusch_dmrs_type1 ? 6 : 4;
-  int nb_re_dmrs = factor * rel15_ul_ref->num_dmrs_cdm_grps_no_data;
-
-  int G[group_size];
-  for (int u = 0; u < group_size; u++) {
-    const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
-    G[u] = nr_get_G(p->rb_size, p->nr_of_symbols, nb_re_dmrs, number_dmrs_symbols, unav_res, p->qam_mod_order, p->nrOfLayers);
+  const int factor = rel15_ul_ref->dmrs_config_type == pusch_dmrs_type1 ? 6 : 4;
+  const int nb_re_dmrs = factor * rel15_ul_ref->num_dmrs_cdm_grps_no_data;
+  int G[rx->group_size];
+  for (int u = 0; u < rx->group_size; u++) {
+    const nfapi_nr_pusch_pdu_t *p = rx->pdus[u];
+    G[u] = nr_get_G(p->rb_size, p->nr_of_symbols, nb_re_dmrs, rx->chest.num_dmrs, rx->unav_res, p->qam_mod_order, p->nrOfLayers);
+    // the symbols are processed in other threads, gold_cache() is per thread
+    const uint32_t *gold = nr_codeword_scrambling_gold(G[u], 0, p->data_scrambling_id, p->rnti);
+    memcpy(rx->scrambling_gold[u], gold, (G[u] + 31) / 32 * sizeof(*gold));
   }
 
-  // scrambling sequences: the symbol tasks expand the part of their symbols. No gold_cache() call in this thread before
-  // join_task_ans() below, so these entries stay valid while the tasks run
-  const uint32_t *scrambling_gold[group_size];
-  for (int u = 0; u < group_size; u++) {
-    const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
-    scrambling_gold[u] = nr_codeword_scrambling_gold(G[u], 0, p->data_scrambling_id, p->rnti);
-  }
-
+  int16_t *ul_valid_re_per_slot = rx->ul_valid_re_per_slot;
   int meas_symbol = -1;
-  for (int sym = 0; sym < frame_parms->symbols_per_slot; sym++) {
-    if (sym >= rel15_ul_ref->start_symbol_index && sym < rel15_ul_ref->start_symbol_index + rel15_ul_ref->nr_of_symbols) {
-      ul_valid_re_per_slot[sym] = get_nb_re_pusch(frame_parms, &joint_pdu, sym, &ptrs_info);
-      if (meas_symbol == -1 && ul_valid_re_per_slot[sym] != 0)
-        meas_symbol = sym;
-    }
+  for (int sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++) {
+    ul_valid_re_per_slot[sym] = get_nb_re_pusch(frame_parms, &rx->joint_pdu, sym, &rx->ptrs_info);
+    if (meas_symbol == -1 && ul_valid_re_per_slot[sym] != 0)
+      meas_symbol = sym;
   }
 
   int nb_re_pusch = meas_symbol >= 0 ? ul_valid_re_per_slot[meas_symbol] : 0;
@@ -1157,41 +1199,41 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   memset(ul_ch_estimates_ext, 0, sizeof(ul_ch_estimates_ext));
   int buffer_length = rel15_ul_ref->rb_size * NR_NB_SC_PER_RB;
   c16_t temp_rxFext[num_sp_streams][buffer_length] __attribute__((aligned(32)));
+  start_single_meas(&rx->meas.extraction);
   for (int aarx = 0; aarx < num_sp_streams; aarx++)
     for (int nl = 0; nl < total_layers; nl++) {
-      start_meas(&gNB->pusch_extraction_stats);
       nr_ulsch_extract_rbs(gNB->common_vars.rxdataF[ant_port_start + aarx] + soffset + meas_symbol * frame_parms->ofdm_symbol_size,
-                           ul_ch_estimates[nl * num_sp_streams + aarx],
+                           rx->ul_ch_estimates[nl * num_sp_streams + aarx],
                            temp_rxFext[aarx],
                            ul_ch_estimates_ext[nl][aarx],
                            get_dmrs_row(rel15_ul_ref->ul_dmrs_symb_pos, dmrs_symbol) * frame_parms->ofdm_symbol_size,
                            (rel15_ul_ref->ul_dmrs_symb_pos >> meas_symbol) & 0x01,
-                           &joint_pdu,
+                           &rx->joint_pdu,
                            frame_parms,
                            rel15_ul_ref->rnti,
-                           IS_BIT_SET(ptrs_info.ptrs_symbols, meas_symbol));
-      stop_meas(&gNB->pusch_extraction_stats);
+                           IS_BIT_SET(rx->ptrs_info.ptrs_symbols, meas_symbol));
     }
+
+  stop_single_meas(&rx->meas.extraction);
 
   //----------------------------------------------------------
   //--------------------- Channel Scaling --------------------
   //----------------------------------------------------------
 
-  int avg[total_layers][num_sp_streams];
   for (int i = 0; i < total_layers; i++)
-    nr_channel_level(size_est, ul_ch_estimates_ext[i], num_sp_streams, avg[i], nb_re_pusch);
+    nr_channel_level(size_est, ul_ch_estimates_ext[i], num_sp_streams, rx->avg[i], nb_re_pusch);
 
   int avgs = 0;
   for (int nl = 0; nl < total_layers; nl++)
     for (int aarx = 0; aarx < num_sp_streams; aarx++)
-      avgs = cmax(avgs, avg[nl][aarx]);
+      avgs = cmax(avgs, rx->avg[nl][aarx]);
 
-  int16_t log2_maxh;
+  int log2_maxh;
   // 2-layer: the receivers' metrics are quadratic in rxdataF_comp/ch_mag/rho, so the input level is
   // capped (nr_2layer_log2_maxh) instead of tracking the channel amplitude without bound. MU-MIMO UEs
   // with different modulation orders are received with MMSE (inner_rx).
-  if (total_layers == 2 && (gNB->pusch_mimo_rx == NR_PUSCH_RX_MMSE || group_mixed_qam))
-    log2_maxh = nr_2layer_log2_maxh(avgs, group_max_qam, true) + nr_mmse_llr_maxh_off(group_max_qam) + log2_approx(num_sp_streams >> 1);
+  if (total_layers == 2 && (gNB->pusch_mimo_rx == NR_PUSCH_RX_MMSE || rx->mixed_qam))
+    log2_maxh = nr_2layer_log2_maxh(avgs, rx->max_qam, true) + nr_mmse_llr_maxh_off(rx->max_qam) + log2_approx(num_sp_streams >> 1);
   else if (total_layers == 2)
     // 2-layer ML / L-best: mod-order-dependent LLR-hotness offset (a uniform -2 tuned for 256QAM
     // over-heats the lower orders and loses the ML gain) plus the antenna-gain term. Same table as the UE.
@@ -1206,98 +1248,55 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   else if (log2_maxh > 14)
     log2_maxh = 14;
 
-  nr_uci_mapping_t map_uci[group_size];
-  for (int u = 0; u < group_size; u++) {
-    pusch_vars_group[u]->uci_info = get_uci_on_pusch_info(rel15_ul_group[u], &ptrs_info, G[u]);
-    map_uci[u] = init_nr_uci_pusch_demux(rel15_ul_group[u], &pusch_vars_group[u]->uci_info, frame_parms, ul_valid_re_per_slot);
-  }
+  rx->log2_maxh = log2_maxh;
 
-  // LLR buffers of this slot, as written by symbol_unscrambling_demux()
-  for (int u = 0; u < group_size; u++) {
-    NR_gNB_PUSCH *pv = pusch_vars_group[u];
+  // LLRs of this slot, as written by symbol_unscrambling_demux()
+  for (int u = 0; u < rx->group_size; u++) {
+    const nfapi_nr_pusch_pdu_t *p = rx->pdus[u];
+    NR_gNB_PUSCH *pv = rx->pusch_vars[u];
+    pv->uci_info = get_uci_on_pusch_info(p, &rx->ptrs_info, G[u]);
+    rx->map_uci[u] = init_nr_uci_pusch_demux(p, &pv->uci_info, frame_parms, ul_valid_re_per_slot);
     const rate_match_info_uci_t *ui = &pv->uci_info;
-    pv->ulsch_llrs = pusch_llr_slice(gNB, map_uci[u].ulsch_total);
+    pv->ulsch_llrs = pusch_llr_slice(rx, rx->map_uci[u].ulsch_total);
 #ifdef LDPC_CUDA
     pv->llr_dev = gNB->pusch_llr_pool_dev + (pv->ulsch_llrs - gNB->pusch_llr_pool);
 #endif
-    pv->ack_llrs = pusch_llr_slice(gNB, ui->E_uci_ACK_actual);
-    pv->csi1_llrs = pusch_llr_slice(gNB, ui->E_uci_CSI1);
-    pv->csi2_llrs = pusch_llr_slice(gNB, ui->E_uci_CSI2);
+    pv->ack_llrs = pusch_llr_slice(rx, ui->E_uci_ACK_actual);
+    pv->csi1_llrs = pusch_llr_slice(rx, ui->E_uci_CSI1);
+    pv->csi2_llrs = pusch_llr_slice(rx, ui->E_uci_CSI2);
+    int offset = 0;
+    for (int sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++) {
+      rx->llr_offset[u][sym] = offset;
+      offset += ul_valid_re_per_slot[sym] * p->qam_mod_order;
+    }
   }
-  stop_meas(&gNB->rx_pusch_init_stats);
+  stop_single_meas(&rx->meas.init);
 
-  start_meas(&gNB->rx_pusch_symbol_processing_stats);
-  int numSymbols = gNB->num_pusch_symbols_per_thread;
-  int total_res = 0;
-  int const loop_iter = CEILIDIV(rel15_ul_ref->nr_of_symbols, numSymbols);
-  puschSymbolProc_t arr[loop_iter];
-  task_ans_t ans;
-  init_task_ans(&ans, loop_iter);
+  start_single_meas(&rx->meas.symbol_processing);
+  const int num_symbols = rel15_ul_ref->nr_of_symbols;
+  int symbols_per_task = gNB->num_pusch_symbols_per_thread;
+  if (symbols_per_task <= 0)
+    symbols_per_task = CEILIDIV(nr_gNB_re_per_task(gNB), rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * total_layers);
+  const int num_tasks = CEILIDIV(num_symbols, symbols_per_task);
+  parallel_step_start(&rx->step, rx->tpool, num_symbols, num_tasks, nr_pusch_symbol_processing, pusch_group_demodulated, rx);
+}
 
-  int sz_arr = 0;
-  for (uint8_t task_index = 0; task_index < loop_iter; task_index++) {
-    int symbol = task_index * numSymbols + rel15_ul_ref->start_symbol_index;
-    int res_per_task = 0;
-    for (int s = 0; s < numSymbols && s + symbol < end_symbol; s++) {
-      int curr_sym = symbol + s;
-      for (int u = 0; u < group_size; u++) {
-        const nfapi_nr_pusch_pdu_t *ue_pdu = rel15_ul_group[u];
-        if (curr_sym == ue_pdu->start_symbol_index) {
-          llr_offset[u][curr_sym] = 0;
-        } else {
-          int prev_sym = curr_sym - 1;
-          int prev_offset = llr_offset[u][prev_sym];
-          int prev_re = ul_valid_re_per_slot[prev_sym];
-          llr_offset[u][curr_sym] = prev_offset + (prev_re * ue_pdu->qam_mod_order);
-        }
-      }
-      res_per_task += ul_valid_re_per_slot[curr_sym];
-    }
-    total_res += res_per_task;
-    if (res_per_task > 0) {
-      puschSymbolProc_t *rdata = &arr[sz_arr];
-      rdata->ans = &ans;
-      ++sz_arr;
-
-      rdata->gNB = gNB;
-      rdata->frame_parms = frame_parms;
-      rdata->rel15_ul = &joint_pdu;
-      rdata->slot = slot;
-      rdata->startSymbol = symbol;
-      // Last task processes remainder symbols
-      rdata->numSymbols = task_index == loop_iter - 1 ? rel15_ul_ref->nr_of_symbols - (loop_iter - 1) * numSymbols : numSymbols;
-      rdata->ul_ch_estimates = ul_ch_estimates;
-      rdata->rxdataF_comp = rxdataF_comp;
-      rdata->ul_valid_re_per_slot = ul_valid_re_per_slot;
-      rdata->llr_offset = llr_offset;
-      rdata->log2_maxh = log2_maxh;
-      rdata->ptrs_symb_pos = ptrs_info.ptrs_symbols;
-      rdata->ptrs_cpe = cpe;
-      rdata->nvar = nvar;
-      rdata->ant_port_start = ant_port_start;
-      rdata->rxFext_slot_mem = rxFext_slot_mem;
-      rdata->pusch_ch_est_dmrs_interpl_slot_mem = pusch_ch_est_dmrs_interpl_slot_mem;
-      rdata->group_size = group_size;
-      rdata->rel15_ul_group = rel15_ul_group;
-      rdata->pusch_vars_group = pusch_vars_group;
-      rdata->scrambling_gold = scrambling_gold;
-      rdata->layer_offsets = layer_offset;
-      rdata->layers_attenuation = total_layers ? log2_approx(max_ch >> 11) : 0;
-      rdata->map_uci = map_uci;
-
-      task_t t = {.func = &nr_pusch_symbol_processing, .args = rdata};
-      pushTpool(&gNB->threadPool, t);
-
-      LOG_D(PHY, "%d.%d Added symbol %d to process, in pipe\n", frame, slot, symbol);
-    } else {
-      completed_task_ans(&ans);
-    }
-  } // symbol loop
-
-  // Complete symbol processing before copying its IQ and interpolated channel estimates.
-  join_task_ans(&ans);
+static void pusch_group_demodulated(void *arg)
+{
+  nr_pusch_rx_t *rx = arg;
+  PHY_VARS_gNB *gNB = rx->gNB;
+  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+  // reference: the UEs of the group have the same resources
+  const nfapi_nr_pusch_pdu_t *rel15_ul_ref = rx->pdus[0];
+  const NR_gNB_PUSCH *joint_pv = rx->pusch_vars[0];
+  const int group_size = rx->group_size;
+  const int num_sp_streams = rx->num_streams;
 
 #if T_TRACER
+  const int frame = rx->frame;
+  const int slot = rx->slot;
+  const int total_layers = rx->num_layers;
+  const int number_dmrs_symbols = rx->chest.num_dmrs;
   int dmrs_port = get_dmrs_port(0, rel15_ul_ref->dmrs_ports);
 
   log_ul_fd_dmrs(frame,
@@ -1306,7 +1305,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                  rel15_ul_ref,
                  number_dmrs_symbols,
                  dmrs_port,
-                 (const c16_t *)(&(pusch_dmrs_slot_mem[0])),
+                 rx->dmrs_trace,
                  rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * rel15_ul_ref->nr_of_symbols * 4);
 
   log_ul_fd_chan_est_dmrs_pos(frame,
@@ -1315,7 +1314,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                               rel15_ul_ref,
                               number_dmrs_symbols,
                               dmrs_port,
-                              (const c16_t *)(&(pusch_ch_est_dmrs_pos_slot_mem[0])),
+                              rx->ch_est_trace,
                               rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * rel15_ul_ref->nr_of_symbols * 4);
 
   log_ul_fd_pusch_iq(frame,
@@ -1324,7 +1323,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                      rel15_ul_ref,
                      number_dmrs_symbols,
                      dmrs_port,
-                     (const c16_t *)(&(rxFext_slot_mem[0])),
+                     rx->rx_trace,
                      rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * rel15_ul_ref->nr_of_symbols * num_sp_streams * 4);
 
   log_ul_fd_chan_est_dmrs_interpl(
@@ -1334,7 +1333,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       rel15_ul_ref,
       number_dmrs_symbols,
       dmrs_port,
-      (const c16_t *)pusch_ch_est_dmrs_interpl_slot_mem,
+      rx->ch_est_interp_trace,
       rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * rel15_ul_ref->nr_of_symbols * num_sp_streams * total_layers * 4);
 #endif
 
@@ -1346,17 +1345,17 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   for (int u = 0; u < group_size; u++) {
     for (int aarx = 0; aarx < num_sp_streams; aarx++) {
       uint64_t ch_level = 0;
-      for (int nl = 0; nl < rel15_ul_group[u]->nrOfLayers; nl++)
-        ch_level += avg[layer_offset[u] + nl][aarx];
+      for (int nl = 0; nl < rx->pdus[u]->nrOfLayers; nl++)
+        ch_level += rx->avg[rx->layer_offset[u] + nl][aarx];
       ue_ch_level[u][aarx] = ch_level;
       group_ch_level[aarx] += ch_level;
     }
   }
 
   for (int u = 0; u < group_size; u++) {
-    NR_gNB_PUSCH *pv = pusch_vars_group[u];
+    NR_gNB_PUSCH *pv = rx->pusch_vars[u];
     // Copy unavailable resources per UE
-    *ret_unav_res_group[u] = unav_res;
+    *rx->ret_unav_res[u] = rx->unav_res;
     // joint_pv->ulsch_power[aarx] is the total received power of the group per antenna
     // Split power measurements per UE
     pv->ulsch_power_tot = 0;
@@ -1370,11 +1369,14 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       pv->ulsch_noise_power_tot += pv->ulsch_noise_power[aarx];
     }
   }
-  stop_meas(&gNB->rx_pusch_symbol_processing_stats);
+  stop_single_meas(&rx->meas.symbol_processing);
 
   // Copy the data to the scope. This cannot be performed in one call to gNBscopeCopy because the data is not contiguous in the
   // buffer due to reference symbol extraction and padding. The gNBscopeCopy call is broken up into steps: trylock, copy, unlock.
-  metadata mt = {.slot = slot, .frame = frame};
+  int total_res = 0;
+  for (int symbol = 0; symbol < NR_SYMBOLS_PER_SLOT; symbol++)
+    total_res += rx->ul_valid_re_per_slot[symbol];
+  metadata mt = {.slot = rx->slot, .frame = rx->frame};
   if (gNBTryLockScopeData(gNB, gNBPuschRxIq, sizeof(c16_t), 1, total_res, &mt)) {
     int buffer_length = ceil_mod(rel15_ul_ref->rb_size * NR_NB_SC_PER_RB, 16);
     size_t offset = 0;
@@ -1383,15 +1385,16 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
          symbol++) {
       gNBscopeCopyUnsafe(gNB,
                          gNBPuschRxIq,
-                         &rxdataF_comp[0][symbol * buffer_length],
-                         sizeof(c16_t) * ul_valid_re_per_slot[symbol],
+                         &rx->rxdataF_comp[0][symbol * buffer_length],
+                         sizeof(c16_t) * rx->ul_valid_re_per_slot[symbol],
                          offset,
                          symbol - rel15_ul_ref->start_symbol_index);
-      offset += sizeof(c16_t) * ul_valid_re_per_slot[symbol];
+      offset += sizeof(c16_t) * rx->ul_valid_re_per_slot[symbol];
     }
     gNBunlockScopeData(gNB, gNBPuschRxIq)
   }
-  uint32_t total_llrs = map_uci[0].ulsch_total;
-  gNBscopeCopyWithMetadata(gNB, gNBPuschLlr, pusch_vars_group[0]->ulsch_llrs, sizeof(int16_t), 1, total_llrs, 0, &mt);
-  return 0;
+  uint32_t total_llrs = rx->map_uci[0].ulsch_total;
+  gNBscopeCopyWithMetadata(gNB, gNBPuschLlr, rx->pusch_vars[0]->ulsch_llrs, sizeof(int16_t), 1, total_llrs, 0, &mt);
+  stop_single_meas(&rx->meas.total);
+  rx->done(rx->done_arg);
 }
