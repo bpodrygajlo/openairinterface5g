@@ -67,7 +67,7 @@ TEST(nr_rlc_no_ue_context, mac_queries_see_nothing)
   char pdu[100];
   EXPECT_EQ(nr_mac_rlc_data_req(0, 0x1003, true, lcid, sizeof(pdu), pdu), 0);
   tb_size_t pdu_sizes[4];
-  EXPECT_EQ(nr_mac_rlc_multi_data_req(0, 0x1003, true, lcid, sizeof(pdu), pdu, pdu_sizes, 4), 0);
+  EXPECT_EQ(nr_mac_rlc_multi_data_req(0, 0x1003, true, lcid, sizeof(pdu), pdu, pdu_sizes, NULL, 4), 0);
   EXPECT_EQ(nr_rlc_get_available_tx_space(0x1003, lcid), -1);
   EXPECT_EQ(nr_rlc_tx_list_occupancy(0x1003, lcid), 0);
   EXPECT_FALSE(rlc_ue_exists(0x1003));
