@@ -202,6 +202,8 @@ typedef struct {
   uint8_t ra_PreambleIndex;
   /// Requested PRACH transmit power in dBm
   int16_t prach_tx_power;
+  /// No other UL until the RAR: the preamble may be sent to the radio ahead, with the slots up to it
+  bool send_ahead;
 } fapi_nr_ul_config_prach_pdu;
 
 typedef struct {

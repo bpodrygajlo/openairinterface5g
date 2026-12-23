@@ -64,6 +64,8 @@
 #define NR_MAC_UE_BSR_TIMER_NOT_RUNNING   (0xFFFF)
 
 #define MAX_NB_SSB (64) // Maximum number of possible SSB indexes
+/// Slots by which the PRACH PDU precedes its slot, for PHY to prepare the preamble off the TX path
+#define NR_UE_PRACH_LEAD_SLOTS 3
 
 // ===============
 // DCI fields defs

@@ -311,16 +311,58 @@ static nr_slot_type_t sl_tx_window_slot_type(const sl_nr_phy_config_request_t *c
              ? NR_MIXED_SLOT : NR_UPLINK_SLOT;
 }
 
-/* txp NULL: nothing is transmitted in the slot, the reorder ring counts the write without adding samples */
-static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
+/* The PRACH sent ahead was written with the TX slots of its range: the TX slots do not write there. A signal of
+   a TX slot there is dropped, an error: the PRACH is sent ahead only when the UE has no other UL */
+static void ue_tx_write(PHY_VARS_NR_UE *UE, openair0_timestamp_t ts, c16_t **txp, int nsamps, int nbAnt, int flags, bool ahead)
 {
-  int writeBlockSize = rxtxD->writeBlockSize;
+  const NR_UE_PRACH *prach = UE->prach_vars[0];
+  // the range is set before its index
+  const int range = ahead ? 0 : __atomic_load_n(&prach->ahead, __ATOMIC_ACQUIRE);
+  const openair0_timestamp_t start = range ? prach->ahead_range[range - 1].start : 0;
+  const openair0_timestamp_t end = range ? prach->ahead_range[range - 1].end : 0;
+  if (nsamps == 0 || ts >= end || ts + nsamps <= start) {
+    int tmp = nrue_ru_write_reorder(UE, ts, (void **)txp, nsamps, nbAnt, flags);
+    AssertFatal(tmp == nsamps, "write to reorder function failed %d", tmp);
+    return;
+  }
+  if (txp)
+    LOG_E(PHY,
+          "TX samples %lu to %lu overlap the PRACH sent ahead in %lu to %lu: dropped\n",
+          (uint64_t)ts,
+          (uint64_t)(ts + nsamps),
+          (uint64_t)start,
+          (uint64_t)end);
+  if (ts < start) {
+    // the burst goes on in the range
+    const int before = flags == TX_BURST_START_AND_END ? TX_BURST_START : flags == TX_BURST_END ? TX_BURST_MIDDLE : flags;
+    int tmp = nrue_ru_write_reorder(UE, ts, (void **)txp, start - ts, nbAnt, before);
+    AssertFatal(tmp == start - ts, "write to reorder function failed %d", tmp);
+  }
+  if (ts + nsamps > end) {
+    const int skip = end - ts;
+    c16_t *after[nbAnt];
+    for (int a = 0; txp && a < nbAnt; a++)
+      after[a] = txp[a] + skip;
+    // the burst started in the range
+    const int cont = flags == TX_BURST_START_AND_END ? TX_BURST_END : flags == TX_BURST_START ? TX_BURST_MIDDLE : flags;
+    int tmp = nrue_ru_write_reorder(UE, end, txp ? (void **)after : NULL, nsamps - skip, nbAnt, cont);
+    AssertFatal(tmp == nsamps - skip, "write to reorder function failed %d", tmp);
+  }
+}
+
+/* txp NULL: nothing is transmitted in the slot, the reorder ring counts the write without adding samples.
+   prach_ahead: written by the job of the PRACH sent ahead, in place of the TX slot */
+static void ue_write_slot(PHY_VARS_NR_UE *UE,
+                          const UE_nr_rxtx_proc_t *proc,
+                          int writeBlockSize,
+                          uint64_t deadline_us,
+                          c16_t **txp,
+                          bool prach_ahead)
+{
   if (writeBlockSize == 0)
     return;
 
-  PHY_VARS_NR_UE *UE = rxtxD->UE;
   const fapi_nr_config_request_t *cfg = &UE->nrUE_config;
-  const UE_nr_rxtx_proc_t *proc = &rxtxD->proc;
 
   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   if (UE->sl_mode == SL_MODE2_SUPPORTED)
@@ -356,7 +398,6 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
   }
 
   if (!IS_SOFTMODEM_RFSIM) {
-    uint64_t deadline_us = rxtxD->absolute_deadline_us;
     struct timespec current_time;
     if (clock_gettime(CLOCK_REALTIME, &current_time)) {
       LOG_E(PHY, "clock_gettime failed\n");
@@ -382,8 +423,7 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
   const int maxWriteBlockSize = get_samples_per_slot(proc->nr_slot_tx, fp);
   while (writeBlockSize > maxWriteBlockSize) {
     const int dummyBlockSize = min(writeBlockSize - maxWriteBlockSize, maxWriteBlockSize);
-    int tmp = nrue_ru_write_reorder(UE, writeTimestamp, (void **)txp, dummyBlockSize, fp->nb_antennas_tx, flags);
-    AssertFatal(tmp == dummyBlockSize, "write samples to reorder function failed %d", tmp);
+    ue_tx_write(UE, writeTimestamp, txp, dummyBlockSize, fp->nb_antennas_tx, flags, prach_ahead);
 
     writeTimestamp += dummyBlockSize;
     writeBlockSize -= dummyBlockSize;
@@ -396,8 +436,7 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
               .num_dl_ul_symbols_list.num_dl
         : num_dl_symbols_slot(cfg, slot);
     const uint num_zero_samples = get_samples_symbol_timestamp(fp, slot, num_dl_symbols);
-    int tmp = nrue_ru_write_reorder(UE, writeTimestamp, (void **)txp, num_zero_samples, fp->nb_antennas_tx, TX_BURST_INVALID);
-    AssertFatal(tmp == num_zero_samples, "write samples to reorder function failed %d", tmp);
+    ue_tx_write(UE, writeTimestamp, txp, num_zero_samples, fp->nb_antennas_tx, TX_BURST_INVALID, prach_ahead);
 
     writeTimestamp += num_zero_samples;
     writeBlockSize -= num_zero_samples;
@@ -421,8 +460,111 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
                          writeBlockSize);
   }
 
-  int tmp = nrue_ru_write_reorder(UE, writeTimestamp, (void **)txp, writeBlockSize, fp->nb_antennas_tx, flags);
-  AssertFatal(tmp == writeBlockSize, "write to reorder function failed %d", tmp);
+  ue_tx_write(UE, writeTimestamp, txp, writeBlockSize, fp->nb_antennas_tx, flags, prach_ahead);
+}
+
+static void RU_write(nr_rxtx_thread_data_t *rxtxD, c16_t **txp)
+{
+  ue_write_slot(rxtxD->UE, &rxtxD->proc, rxtxD->writeBlockSize, rxtxD->absolute_deadline_us, txp, false);
+}
+
+typedef struct {
+  PHY_VARS_NR_UE *UE;
+  UE_nr_rxtx_proc_t proc; ///< TX slot scheduled when the PRACH was sent ahead
+  openair0_timestamp_t start; ///< end of its write
+  int lead; ///< slots from it to the first PRACH slot
+  int prach_slots;
+} prach_ahead_t;
+
+/* Write the preamble to the radio with the TX slots from the one after a->proc to the last PRACH slot, as their TX slots
+   would: the radio gets the PRACH that many slots ahead */
+static void prach_ahead_job(void *arg)
+{
+  prach_ahead_t *a = arg;
+  PHY_VARS_NR_UE *UE = a->UE;
+  NR_UE_PRACH *prach = UE->prach_vars[0];
+  const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  const fapi_nr_ul_config_prach_pdu *pdu = &prach->prach_pdu;
+  const int slot0 = a->proc.nr_slot_tx;
+  const int nb_tx = fp->nb_antennas_tx;
+
+  // the PRACH slots do not take it anymore, a reset or the next PDU first wait for this job
+  const bool taken = nr_ue_prach_take(prach);
+  DevAssert(taken);
+  const int prach_len = get_samples_slot_duration(fp, pdu->prach_slot, a->prach_slots);
+  c16_t *buf[nb_tx];
+  for (int ant = 0; ant < nb_tx; ant++)
+    buf[ant] = malloc16_clear(prach_len * sizeof(c16_t));
+  nr_prach_transmit(UE, &prach->wf, prach->frame, pdu->prach_slot, buf);
+  UE->tx_power_dBm[pdu->prach_slot] = pdu->prach_tx_power;
+
+  // the slots follow the write of a->proc, as their TX slots would
+  const openair0_timestamp_t first = a->start;
+  const int slot1 = (slot0 + 1) % fp->slots_per_frame;
+  const openair0_timestamp_t prach_ts = first + get_samples_slot_duration(fp, slot1, a->lead - 1);
+  for (int i = 0; i < a->lead - 1 + a->prach_slots; i++) {
+    UE_nr_rxtx_proc_t proc = a->proc;
+    const int s = slot0 + 1 + i;
+    proc.nr_slot_tx = s % fp->slots_per_frame;
+    proc.frame_tx = (proc.frame_tx + s / fp->slots_per_frame) % MAX_FRAME_NUMBER;
+    const openair0_timestamp_t start = first + get_samples_slot_duration(fp, slot1, i);
+    const openair0_timestamp_t end = first + get_samples_slot_duration(fp, slot1, i + 1);
+    proc.timestamp_tx = start;
+    c16_t *txp[nb_tx];
+    const bool in_prach = i >= a->lead - 1;
+    for (int ant = 0; in_prach && ant < nb_tx; ant++)
+      txp[ant] = buf[ant] + (start - prach_ts);
+    ue_write_slot(UE, &proc, end - start, UINT64_MAX, in_prach ? txp : NULL, true);
+  }
+  for (int ant = 0; ant < nb_tx; ant++)
+    free(buf[ant]);
+  LOG_D(PHY,
+        "[UE %d][RAPROC] PRACH Msg1 of %d.%d sent ahead (preamble %d, digital power %d dB)\n",
+        UE->Mod_id,
+        prach->frame,
+        pdu->prach_slot,
+        pdu->ra_PreambleIndex,
+        dB_fixed(prach->wf.energy));
+  completed_task_ans(&prach->done);
+  free(a);
+}
+
+/* RX thread, before scheduling the TX slot proc of writeBlockSize samples: send the requested PRACH ahead, in place of its
+   TX slots, if they are not scheduled yet and their timing is known: no NTN timing update, no drift compensation */
+static void prach_send_ahead(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, int writeBlockSize, int duration_rx_to_tx, bool ntn)
+{
+  NR_UE_PRACH *prach = UE->prach_vars[0];
+  const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  const fapi_nr_ul_config_prach_pdu *pdu = &prach->prach_pdu;
+  const int nb_slot = fp->slots_per_frame;
+  const int frame_slots = MAX_FRAME_NUMBER * nb_slot;
+  const int lead =
+      (prach->frame * nb_slot + pdu->prach_slot - proc->frame_tx * nb_slot - proc->nr_slot_tx + frame_slots) % frame_slots;
+  if (lead < 1 || lead > nb_slot || writeBlockSize == 0 || ntn)
+    return;
+  const int prach_slots = pdu->prach_format < 4 ? get_long_prach_dur(pdu->prach_format, fp->numerology_index) : 1;
+  const int n = lead - 1 + prach_slots;
+  // the drift compensation changes the TX slot of the last RX slot of a frame
+  for (int i = 1; i <= n; i++)
+    if ((proc->nr_slot_tx + i - duration_rx_to_tx + nb_slot) % nb_slot == nb_slot - 1)
+      return;
+  const openair0_timestamp_t start = proc->timestamp_tx + writeBlockSize;
+  const openair0_timestamp_t end = start + get_samples_slot_duration(fp, (proc->nr_slot_tx + 1) % nb_slot, n);
+  // the reorder ring (a frame) forces out what is half a ring behind its last sample: the TX slots before, still to write
+  if (end - (proc->timestamp_tx - get_samples_slot_duration(fp, 0, duration_rx_to_tx)) > fp->samples_per_frame / 2)
+    return;
+  // the TX slots of the PRACH are scheduled after this: they do not send it
+  for (int s = 0; s < prach_slots; s++)
+    prach->tx_frame[(pdu->prach_slot + s) % nb_slot] = -1;
+  const int range = prach->ahead_count++ % 2;
+  prach->ahead_range[range].start = start;
+  prach->ahead_range[range].end = end;
+  __atomic_store_n(&prach->ahead, range + 1, __ATOMIC_RELEASE);
+  init_task_ans(&prach->done, 1);
+  prach->ahead_pushed = true;
+  prach_ahead_t *a = malloc_or_fail(sizeof(*a));
+  *a = (prach_ahead_t){.UE = UE, .proc = *proc, .start = start, .lead = lead, .prach_slots = prach_slots};
+  pushTpool(&get_nrUE_params()->Tpool, (task_t){.func = prach_ahead_job, .args = a});
 }
 
 /* PUSCH data job of a TX slot: starts once the previous slot is scheduled, possibly before the DL decoding the UCI of the slot
@@ -512,11 +654,21 @@ void processSlotTX(void *arg)
         UE->if_inst->ul_indication(&rxtxD->tx->ul_indication);
         stop_meas(&UE->ue_ul_indication_stats);
       }
-      dynamic_barrier_join(rxtxD->next_barrier);
+      // the first PRACH slot also fills the TX buffer of the next ones: they wait for it
+      const bool prach = UE->prach_vars[0]->tx_frame[proc->nr_slot_tx] == proc->frame_tx;
+      if (!prach)
+        dynamic_barrier_join(rxtxD->next_barrier);
 
       transmit = phy_procedures_nrUE_TX(UE, proc, phy_data, txp);
+      if (prach)
+        dynamic_barrier_join(rxtxD->next_barrier);
     }
   } else {
+    // MAC prepares PRACH ahead of its slot, which can come after DL slots: tell it of every slot
+    if (UE->sl_mode != SL_MODE2_SUPPORTED && UE->if_inst != NULL && UE->if_inst->ul_indication != NULL) {
+      rxtxD->tx->ul_indication.empty_tx_slot = !UE->fd_ifdevice && rxtxD->writeBlockSize == 0;
+      UE->if_inst->ul_indication(&rxtxD->tx->ul_indication);
+    }
     dynamic_barrier_join(rxtxD->next_barrier);
     transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
   }
@@ -627,6 +779,7 @@ static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE, Actor_t *dl_actors, Acto
   if (UE->synch_request.received_synch_request == 1) {
     // Finish old-cell jobs before changing their radio configuration or HARQ state.
     flush_ue_actors(UE, dl_actors, ul_actors);
+    nr_ue_prach_reset(UE->prach_vars[0]);
 
     // if upper layers signal BW scan we do as instructed by command line parameter
     // if upper layers disable BW scan we set it to false
@@ -1468,6 +1621,8 @@ void *UE_thread(void *arg)
     const float deadline_us = samples_diff * 1e3 / fp->samples_per_subframe;
     const uint64_t absolute_deadline_us = current_time.tv_sec * 1e6 + current_time.tv_nsec * 1e-3 + deadline_us;
 
+    // a PRACH request resets the TA before asking for sending ahead: read with it
+    const bool prach_ahead = __atomic_exchange_n(&UE->prach_vars[0]->ahead_wanted, false, __ATOMIC_ACQ_REL);
     // but use current UE->timing_advance value to compute writeBlockSize
     int writeBlockSize = get_samples_per_slot((slot_nr + duration_rx_to_tx) % nb_slot_frame, fp) - iq_shift_to_apply;
     int new_timing_advance = UE->timing_advance + UE->timing_advance_ntn;
@@ -1503,6 +1658,9 @@ void *UE_thread(void *arg)
     UE_nr_rxtx_proc_t proc_tx = curMsg.proc;
     proc_tx.timestamp_tx = writeTimestamp;
     const uint64_t next_tx_slot_and_frame = absolute_slot + duration_rx_to_tx + 1;
+    // before the TX slot is scheduled: the PRACH takes the place of the next ones
+    if (prach_ahead)
+      prach_send_ahead(UE, &proc_tx, writeBlockSize, duration_rx_to_tx, ntn_koffset || UE->nrUE_config.ntn_config.params_changed);
     if (!sl)
       ue_thread_schedule_tx_slot(UE,
                                  &proc_tx,

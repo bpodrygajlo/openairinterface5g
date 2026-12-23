@@ -210,10 +210,42 @@ typedef struct {
                            // TODO: for multi-peer reception this pool must be sized
                            // as num_peers * NR_MAX_SLSCH_HARQ_PROCESSES
 
+/// Preamble prepared ahead of its transmit slot
 typedef struct {
-  bool active;
-  int num_prach_slots;
+  c16_t *bins; ///< frequency bins, dftlen
+  c16_t *body; ///< IDFT of the bins, dftlen; unused with an FD device
+  int capacity; ///< allocated samples per buffer
+  int dftlen;
+  int Ncp;
+  int repetitions;
+  int prach_start; ///< samples from the start of the first PRACH slot
+  int prach_slots; ///< slots the preamble spans
+  int32_t energy;
+} nr_ue_prach_waveform_t;
+
+typedef struct {
+  /// Frame in which each TX slot carries the requested preamble, -1 if none. Written when the PDU arrives, before the
+  /// slot's TX processing; each slot's TX worker clears its own entry.
+  int16_t tx_frame[NR_MAX_SLOTS_PER_FRAME];
   fapi_nr_ul_config_prach_pdu prach_pdu;
+  int frame; ///< frame of the first PRACH slot
+  /// true from the PDU arrival until the preparation job is joined (atomic exchange: by the first PRACH slot, the job
+  /// sending it ahead, or the next PDU)
+  bool job_pending;
+  /// PDU with send_ahead arrived: the RX thread may send the preamble ahead (atomic, release by the PDU arrival)
+  bool ahead_wanted;
+  /// Sent ahead: a job writes the preamble to the radio with the TX slots up to it, which do not write in
+  /// ahead_range[ahead - 1] (atomic, 0: none, release by the RX thread after the range). The RX thread alternates the two
+  /// ranges: a TX slot still checking the previous one reads it unchanged
+  int ahead;
+  struct {
+    openair0_timestamp_t start, end;
+  } ahead_range[2];
+  unsigned int ahead_count; ///< PRACHs sent ahead, RX thread only
+  bool ahead_pushed; ///< the job sending ahead is to join (done)
+  task_ans_t ready; ///< completed by the preparation job
+  task_ans_t done; ///< completed by the job sending ahead
+  nr_ue_prach_waveform_t wf;
 } NR_UE_PRACH;
 
 typedef struct {

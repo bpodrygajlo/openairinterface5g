@@ -119,6 +119,8 @@ void release_mac_configuration(NR_UE_MAC_INST_t *mac,
           performs BSR/SR/PHR procedures, random access procedure handler and DLSCH/ULSCH procedures.
    \param dl_info     DL indication
    \param ul_info     UL indication*/
+/// RA initiation and PRACH, for every TX slot: the PRACH PDU goes to PHY NR_UE_PRACH_LEAD_SLOTS before its slot.
+void nr_ue_ra_tx_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx, bool empty_tx_slot);
 void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info);
 void nr_ue_ul_scheduler_pusch(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info);
 void nr_ue_dl_scheduler(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *dl_info);

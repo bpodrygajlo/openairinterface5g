@@ -296,6 +296,21 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      uint16_t ptrs_symb_pos);
 
 int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t slot, int16_t tx_amp, c16_t **txData);
+/// Build the preamble of prach_pdu for its first slot (prach_pdu->prach_slot of frame) into wf. Does not use the TX buffer.
+int32_t nr_prach_prepare(PHY_VARS_NR_UE *ue,
+                         const fapi_nr_ul_config_prach_pdu *prach_pdu,
+                         int frame,
+                         int16_t tx_amp,
+                         nr_ue_prach_waveform_t *wf);
+/// Put a prepared preamble in txData, the TX buffer of its first slot, or send it to the FD device.
+void nr_prach_transmit(PHY_VARS_NR_UE *ue, const nr_ue_prach_waveform_t *wf, int frame, int slot, c16_t **txData);
+/// Record a PRACH PDU for a later slot and prepare its preamble on the thread pool. A pending PRACH is replaced: its slot
+/// did not come (an NTN timing jump skipped it). With send_ahead, the RX thread may send it ahead instead of its TX slots.
+void nr_ue_prach_request(PHY_VARS_NR_UE *ue, int frame, const fapi_nr_ul_config_prach_pdu *pdu);
+/// Take the preparation job of the requested PRACH: false if another took it. Then wait for it.
+bool nr_ue_prach_take(NR_UE_PRACH *prach);
+/// Wait for a pending preparation and forget the requested PRACH.
+void nr_ue_prach_reset(NR_UE_PRACH *prach);
 bool nr_pbch_detection(const UE_nr_rxtx_proc_t *proc,
                        const NR_DL_FRAME_PARMS *frame_parms,
                        int Nid_cell,
