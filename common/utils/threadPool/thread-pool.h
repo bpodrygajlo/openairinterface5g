@@ -24,23 +24,44 @@
   #define THREADINIT   PTHREAD_MUTEX_INITIALIZER
 #endif
 
+/// A worker takes the oldest task of the highest priority. A running task is not interrupted.
+typedef enum { TPOOL_PRIO_NORMAL, TPOOL_PRIO_HIGH, TPOOL_NUM_PRIO } tpool_prio_t;
+
+/// Queue of tasks, grows when full. cap is a power of 2.
+typedef struct {
+  task_t *buf;
+  uint32_t cap;
+  uint32_t head;
+  uint32_t tail;
+} tpool_queue_t;
+
+struct tpool_worker_s;
+
 typedef struct {
   pthread_t* t_arr;
   size_t len_thr;
 
-  _Atomic(uint64_t) index;
-
-  void* q_arr;
-
-  pthread_barrier_t barrier;
-  _Atomic(uint64_t) dead_mask;
+  pthread_mutex_t mutex;
+  tpool_queue_t queue[TPOOL_NUM_PRIO];
+  struct tpool_worker_s *workers;
+  /// sleeping workers, the last one to sleep is the first one woken up
+  int *idle;
+  int num_idle;
+  bool stop;
 } tpool_t;
 
 /// @brief Push job to threadpool. May run task inline in case there are no worker threads
-///        defined for threadpool
+///        defined for threadpool. A task pushed by a worker gets the priority of the task
+///        this worker runs, others TPOOL_PRIO_NORMAL.
 /// @param tpool threadpool to use
 /// @param task task description
 void pushTpool(tpool_t *tpool, task_t task);
+
+/// @brief As pushTpool(), with a given priority
+void pushTpool_prio(tpool_t *tpool, task_t task, tpool_prio_t prio);
+
+/// @brief Push n tasks at once
+void pushTpool_many(tpool_t *tpool, const task_t *tasks, int n);
 
 /// @brief Push one task of a batch the caller then joins on; the last task runs on the calling
 ///        thread instead of waking a worker, saving a wakeup and a context switch per batch.
@@ -48,7 +69,8 @@ void pushTpool(tpool_t *tpool, task_t task);
 /// init_task_ans()/join_task_ans() are used as with pushTpool(): the inline task signals
 /// completion through completed_task_ans() like a worker-run one. With a NULL tpool, all tasks
 /// run inline. Suits batches of similar-sized tasks: otherwise the caller may draw a long one
-/// and finish after the workers.
+/// and finish after the workers. Not for a caller running in the pool: a task does not wait for
+/// other tasks, see task_step.h.
 ///
 /// @param tpool threadpool to use
 /// @param task task description
@@ -61,7 +83,7 @@ static inline void pushTpool_batch(tpool_t *tpool, task_t task, bool is_last)
     pushTpool(tpool, task);
 }
 
-/// @brief Abort tpool, stop all threads and return
+/// @brief Run the queued tasks and those they push, stop all threads and return
 /// @param t 
 void abortTpool(tpool_t *t);
 

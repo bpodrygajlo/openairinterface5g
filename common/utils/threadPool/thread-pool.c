@@ -3,118 +3,132 @@
  */
 
 #define _GNU_SOURCE
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <string.h>
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "thread-pool.h"
-#include "bounded_notified_fifo.h"
-#include <sys/sysinfo.h>
+#include "common/utils/utils.h"
 
-typedef struct {
-  tpool_t* tpool;
+#define TPOOL_QUEUE_INITIAL_SIZE 256 // power of 2
+#define TPOOL_MAX_WORKERS 128
+
+/// One condition variable per worker, to choose which one wakes up
+typedef struct tpool_worker_s {
+  pthread_cond_t cond;
+  bool wake;
+  tpool_t *tpool;
   int idx;
-} task_thread_args_t;
+} tpool_worker_t;
 
-void pushTpool(tpool_t* tpool, task_t task)
-{
-  DevAssert(tpool != NULL);
-  if (tpool->len_thr == 0) {
-    task.func(task.args);
-    return;
-  }
+static __thread int tpool_worker_index = -1;
+static __thread tpool_prio_t current_prio = TPOOL_PRIO_NORMAL;
 
-  size_t const index = tpool->index++;
-  size_t const len_thr = tpool->len_thr;
-
-  not_q_t* q_arr = (not_q_t*)tpool->q_arr;
-
-  for (size_t i = 0; i < len_thr; ++i) {
-    if (try_push_not_q(&q_arr[(i + index) % len_thr], task)) {
-      return;
-    }
-  }
-
-  push_not_q(&q_arr[index % len_thr], task);
-}
-
-// Same as above, but avoid certain tpool workers based on the mask
-void pushTpool_mask(tpool_t* tpool, task_t task, uint64_t mask)
-{
-  DevAssert(tpool != NULL);
-  if (tpool->len_thr == 0) {
-    task.func(task.args);
-    return;
-  }
-
-  size_t index = tpool->index++;
-  size_t const len_thr = tpool->len_thr;
-
-  not_q_t* q_arr = (not_q_t*)tpool->q_arr;
-
-  for (size_t i = 0; i < len_thr; ++i) {
-    int index = (i + tpool->index) % len_thr;
-    if ((1UL << index) & mask)
-      continue;
-    if (try_push_not_q(&q_arr[index], task)) {
-      return;
-    }
-  }
-
-  while ((1ULL << (index % len_thr)) & mask)
-    index++;
-  push_not_q(&q_arr[index % len_thr], task);
-}
-
-__thread int tpool_worker_index = -1;
 int get_tpool_worker_index(void)
 {
   return tpool_worker_index;
 }
 
-static void* worker_thread(void* arg)
+static void queue_put(tpool_queue_t *q, task_t task)
 {
-  DevAssert(arg != NULL);
+  if (q->head - q->tail == q->cap) {
+    task_t *buf = calloc_or_fail(2 * (size_t)q->cap, sizeof(*buf));
+    for (uint32_t i = 0; i < q->cap; i++)
+      buf[i] = q->buf[(q->tail + i) & (q->cap - 1)];
+    free(q->buf);
+    q->buf = buf;
+    q->tail = 0;
+    q->head = q->cap;
+    q->cap *= 2;
+  }
+  q->buf[q->head++ & (q->cap - 1)] = task;
+}
 
-  task_thread_args_t* args = (task_thread_args_t*)arg;
-  int const idx = args->idx;
-  tpool_worker_index = idx;
-  tpool_t* tpool = args->tpool;
-
-  uint32_t const len = tpool->len_thr;
-  uint32_t const num_it = 2 * (tpool->len_thr + idx);
-
-  not_q_t* q_arr = (not_q_t*)tpool->q_arr;
-
-  init_not_q(&q_arr[idx], idx);
-  // Synchronize all threads
-  pthread_barrier_wait(&tpool->barrier);
-
-  for (;;) {
-    ret_try_t ret = {.success = false};
-
-    for (uint32_t i = idx; i < num_it; ++i) {
-      ret = try_pop_not_q(&q_arr[i % len]);
-      if (ret.success == true)
-        break;
+static bool queue_get(tpool_t *tpool, task_t *task, tpool_prio_t *prio)
+{
+  for (int p = TPOOL_NUM_PRIO - 1; p >= 0; p--) {
+    tpool_queue_t *q = &tpool->queue[p];
+    if (q->head != q->tail) {
+      *task = q->buf[q->tail++ & (q->cap - 1)];
+      *prio = p;
+      return true;
     }
+  }
+  return false;
+}
 
-    if (ret.success == false) {
-      if (pop_not_q(&q_arr[idx], &ret) == false)
-        break;
-    }
+static void run_task(task_t task, tpool_prio_t prio)
+{
+  const tpool_prio_t saved = current_prio;
+  current_prio = prio;
+  task.func(task.args);
+  current_prio = saved;
+}
 
-    if (ret.t.func == NULL && ret.t.args == NULL) {
-      tpool->dead_mask |= 1ULL << idx;
-      if (__builtin_popcountll(tpool->dead_mask) == tpool->len_thr)
-        break;
-      pushTpool_mask(tpool, (task_t){.args = NULL, .func = NULL}, tpool->dead_mask);
-      break;
-    }
-    ret.t.func(ret.t.args);
+static void push_tasks(tpool_t *tpool, const task_t *tasks, int n, tpool_prio_t prio)
+{
+  DevAssert(tpool != NULL);
+  if (tpool->len_thr == 0) {
+    for (int i = 0; i < n; i++)
+      run_task(tasks[i], prio);
+    return;
   }
 
-  free(args);
+  tpool_worker_t *woken[TPOOL_MAX_WORKERS];
+  int num_woken = 0;
+  mutexlock(tpool->mutex);
+  for (int i = 0; i < n; i++) {
+    queue_put(&tpool->queue[prio], tasks[i]);
+    if (tpool->num_idle > 0) {
+      tpool_worker_t *w = &tpool->workers[tpool->idle[--tpool->num_idle]];
+      w->wake = true;
+      woken[num_woken++] = w;
+    }
+  }
+  mutexunlock(tpool->mutex);
+  for (int i = 0; i < num_woken; i++)
+    condsignal(woken[i]->cond);
+}
+
+void pushTpool_prio(tpool_t *tpool, task_t task, tpool_prio_t prio)
+{
+  push_tasks(tpool, &task, 1, prio);
+}
+
+void pushTpool(tpool_t *tpool, task_t task)
+{
+  push_tasks(tpool, &task, 1, current_prio);
+}
+
+void pushTpool_many(tpool_t *tpool, const task_t *tasks, int n)
+{
+  push_tasks(tpool, tasks, n, current_prio);
+}
+
+static void *worker_thread(void *arg)
+{
+  tpool_worker_t *w = arg;
+  tpool_t *tpool = w->tpool;
+  tpool_worker_index = w->idx;
+
+  mutexlock(tpool->mutex);
+  while (true) {
+    task_t task;
+    tpool_prio_t prio;
+    if (queue_get(tpool, &task, &prio)) {
+      mutexunlock(tpool->mutex);
+      run_task(task, prio);
+      mutexlock(tpool->mutex);
+      continue;
+    }
+    if (tpool->stop)
+      break;
+    w->wake = false;
+    tpool->idle[tpool->num_idle++] = w->idx;
+    while (!w->wake)
+      condwait(w->cond, tpool->mutex);
+  }
+  mutexunlock(tpool->mutex);
   return NULL;
 }
 
@@ -129,7 +143,7 @@ void initNamedTpool(char* params, tpool_t* tpool, bool performanceMeas, char* na
   char *saveptr, *curptr;
   char* parms_cpy = strdup(params);
   curptr = strtok_r(parms_cpy, ",", &saveptr);
-  int core_id[128] = {0};
+  int core_id[TPOOL_MAX_WORKERS] = {0};
   int num_workers = 0;
   while (curptr != NULL) {
     int c = toupper(curptr[0]);
@@ -139,6 +153,7 @@ void initNamedTpool(char* params, tpool_t* tpool, bool performanceMeas, char* na
         break;
 
       default:
+        AssertFatal(num_workers < TPOOL_MAX_WORKERS, "at most %d workers in a thread pool\n", TPOOL_MAX_WORKERS);
         core_id[num_workers++] = atoi(curptr);
     }
 
@@ -146,33 +161,31 @@ void initNamedTpool(char* params, tpool_t* tpool, bool performanceMeas, char* na
   }
   free(parms_cpy);
 
-  if (num_workers) {
-    tpool->q_arr = calloc(num_workers, sizeof(not_q_t));
-    AssertFatal(tpool->q_arr != NULL, "Memory exhausted");
-
-    tpool->t_arr = calloc(num_workers, sizeof(pthread_t));
-    AssertFatal(tpool->t_arr != NULL, "Memory exhausted");
-  }
+  // held for a few instructions: spin before sleeping
+  pthread_mutexattr_t attr;
+  pthread_mutexattr_init(&attr);
+  pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ADAPTIVE_NP);
+  int rc = pthread_mutex_init(&tpool->mutex, &attr);
+  AssertFatal(rc == 0, "cannot initialize the mutex of thread pool %s: %d\n", tname, rc);
+  pthread_mutexattr_destroy(&attr);
   tpool->len_thr = num_workers;
+  if (num_workers == 0)
+    return;
 
-  tpool->index = 0;
-
-  const pthread_barrierattr_t* barrier_attr = NULL;
-  int rc = pthread_barrier_init(&tpool->barrier, barrier_attr, num_workers + 1);
-  DevAssert(rc == 0);
-
-  for (size_t i = 0; i < num_workers; ++i) {
-    task_thread_args_t* args = malloc(sizeof(task_thread_args_t));
-    AssertFatal(args != NULL, "Memory exhausted");
-    args->idx = i;
-    args->tpool = tpool;
-    char name[64];
-    sprintf(name, "%s%ld_%d", tname, i, core_id[i]);
-    threadCreate(&tpool->t_arr[i], worker_thread, args, name, core_id[i], OAI_PRIORITY_RT_MAX);
+  for (int p = 0; p < TPOOL_NUM_PRIO; p++)
+    tpool->queue[p] = (tpool_queue_t){.buf = calloc_or_fail(TPOOL_QUEUE_INITIAL_SIZE, sizeof(task_t)), .cap = TPOOL_QUEUE_INITIAL_SIZE};
+  tpool->idle = calloc_or_fail(num_workers, sizeof(*tpool->idle));
+  tpool->workers = calloc_or_fail(num_workers, sizeof(*tpool->workers));
+  tpool->t_arr = calloc_or_fail(num_workers, sizeof(*tpool->t_arr));
+  for (int i = 0; i < num_workers; ++i) {
+    tpool->workers[i] = (tpool_worker_t){.tpool = tpool, .idx = i};
+    condinit(tpool->workers[i].cond);
   }
-
-  // Syncronize thread pool threads. All the threads started
-  pthread_barrier_wait(&tpool->barrier);
+  for (int i = 0; i < num_workers; ++i) {
+    char thread_name[64];
+    snprintf(thread_name, sizeof(thread_name), "%s%d_%d", tname, i, core_id[i]);
+    threadCreate(&tpool->t_arr[i], worker_thread, &tpool->workers[i], thread_name, core_id[i], OAI_PRIORITY_RT_MAX);
+  }
 }
 
 void initFloatingCoresTpool(int nbThreads, tpool_t* pool, bool performanceMeas, char* name)
@@ -187,27 +200,31 @@ void initFloatingCoresTpool(int nbThreads, tpool_t* pool, bool performanceMeas, 
   initNamedTpool(threads, pool, performanceMeas, name);
 }
 
-
 void abortTpool(tpool_t* tpool)
 {
   if (tpool->len_thr > 0) {
-    not_q_t* q_arr = (not_q_t*)tpool->q_arr;
+    mutexlock(tpool->mutex);
+    tpool->stop = true;
+    while (tpool->num_idle > 0) {
+      tpool_worker_t *w = &tpool->workers[tpool->idle[--tpool->num_idle]];
+      w->wake = true;
+      condsignal(w->cond);
+    }
+    mutexunlock(tpool->mutex);
 
-    pushTpool(tpool, (task_t){.args = NULL, .func = NULL});
-
-    for (uint32_t i = 0; i < tpool->len_thr; ++i) {
+    for (int i = 0; i < tpool->len_thr; ++i) {
       int rc = pthread_join(tpool->t_arr[i], NULL);
       DevAssert(rc == 0);
     }
+    // the last tasks may signal the condition of a worker that has ended: destroy them after every worker
+    for (int i = 0; i < tpool->len_thr; ++i)
+      conddestroy(tpool->workers[i].cond);
 
-    for (uint32_t i = 0; i < tpool->len_thr; ++i) {
-      free_not_q(&q_arr[i]);
-    }
-
-    free(tpool->q_arr);
+    for (int p = 0; p < TPOOL_NUM_PRIO; p++)
+      free(tpool->queue[p].buf);
+    free(tpool->idle);
+    free(tpool->workers);
     free(tpool->t_arr);
   }
-
-  int rc = pthread_barrier_destroy(&tpool->barrier);
-  DevAssert(rc == 0);
+  mutexdestroy(tpool->mutex);
 }
