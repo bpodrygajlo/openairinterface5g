@@ -136,17 +136,6 @@ typedef struct RU_prec_t_s{
   int index;
 } RU_prec_t;
 
-typedef struct {
- int startSymbol;
- int endSymbol;
- int slot;
- const c16_t *rxdata;
- c16_t *rxdataF;
- const NR_DL_FRAME_PARMS *fp;
- int32_t sample_offet;
- task_ans_t *ans;
-} feprx_cmd_t;
-
 /// OFDM modulation of the TX slot in progress (nrRU)
 typedef struct {
   parallel_step_t step;
@@ -571,8 +560,6 @@ typedef struct RU_t_s {
   uint64_t if_frequency;
   /// UL IF frequency offset to DL IF frequency in Hz
   int if_freq_offset;
-  /// to signal end of feprx
-  notifiedFIFO_t *respfeprx;
   /// to signal end of feptx
   notifiedFIFO_t *respfeptx;
   /// core id for RX fhaul (IF5 ECPRI)

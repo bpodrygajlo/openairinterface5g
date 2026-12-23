@@ -83,7 +83,23 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB,
                                  const nfapi_nr_dl_tti_ssb_pdu *ssb_pdu,
                                  int prb_mask_words);
 void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa, const c16_t *txdataF, int nbins);
-void nr_fep_tp(RU_t *ru, int slot);
+/// Front end of an RX slot: OFDM demodulation of the antennas and of the PRACH ending in the slot
+typedef struct {
+  parallel_step_t step;
+  RU_t *ru;
+  int slot;
+  /// of the symbols of each antenna
+  int num_parts;
+  void (*done)(void *done_arg);
+  void *done_arg;
+} nr_feprx_t;
+
+/// Pushes the work to the thread pool of the RU: done is called at the end by the last task. f is used until then.
+void nr_feprx_start(nr_feprx_t *f,
+                    RU_t *ru,
+                    int slot,
+                    void (*done)(void *done_arg),
+                    void *done_arg);
 /// OFDM modulation of a DL slot in the thread pool of the RU, without waiting. done is called once at the end, from any
 /// thread, possibly before this returns. One slot at a time.
 void nr_feptx_start(RU_t *ru, int slot, void (*done)(void *done_arg), void *done_arg);

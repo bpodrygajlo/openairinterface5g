@@ -28,6 +28,7 @@
 #include "PHY/defs_RU.h"
 #include "PHY/defs_gNB.h"
 #include "executables/nr-softmodem.h"
+#include "executables/gnb_rx_slots.h"
 #include "radio/COMMON/gnb_fhi72_if.h"
 #include "PHY/defs_nr_common.h"
 #include "PHY/impl_defs_nr.h"
@@ -48,7 +49,6 @@
 
 #define TICK_TO_US(ts) (ts.trials==0?0:ts.diff/ts.trials)
 #define L1STATSSTRLEN 16384
-static void rx_func(processingData_L1_t *param);
 
 /// TX slot: MAC scheduler, trigger of the RX slot, generation, front end and TX write
 typedef struct {
@@ -135,14 +135,8 @@ static void tx_func(job_t *job)
   // PRACH/PUCCH/PUSCH, so trigger RX chain processing
   nr_save_ul_tti_req(gNB, &sched_response->UL_tti_req);
   LOG_D(NR_PHY, "Trigger RX for %d.%d\n", frame_rx, slot_rx);
-  notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->resp_L1, NULL);
-  processingData_L1_t *syncMsg = NotifiedFifoData(res);
-  syncMsg->gNB = gNB;
-  syncMsg->frame_rx = frame_rx;
-  syncMsg->slot_rx = slot_rx;
-  syncMsg->timestamp_tx = info->timestamp_tx;
-  res->key = slot_rx;
-  pushNotifiedFIFO(&gNB->resp_L1, res);
+  if (SLOT_HAS_UL(nr_slot_select(&gNB->gNB_config, frame_rx, slot_rx)))
+    gNB_rx_slot_scheduled(gNB, frame_rx, slot_rx);
 
   job_hold(job); // dropped by tx_modulated()
   if (SLOT_HAS_DL(tx->slot_type)) {
@@ -184,111 +178,6 @@ bool gNB_push_tx_job(PHY_VARS_gNB *gNB, int frame_tx, int slot_tx, int frame_rx,
   return false;
 }
 
-void *L1_rx_thread(void *arg) 
-{
-  PHY_VARS_gNB *gNB = (PHY_VARS_gNB*)arg;
-
-  while (oai_exit == 0) {
-     notifiedFIFO_elt_t *res = pullNotifiedFIFO(&gNB->resp_L1);
-     if (res == NULL)
-       break;
-     processingData_L1_t *info = (processingData_L1_t *)NotifiedFifoData(res);
-     nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, info->frame_rx, info->slot_rx);
-     START_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
-     rx_func(info);
-     STOP_MEAS_FULL_SLOT(&gNB->l1_rx_proc, slot_type, NR_UPLINK_SLOT);
-     delNotifiedFIFO_elt(res);
-  }
-  return NULL;
-}
-static nfapi_nr_p7_message_header_t fapi_get_header(int phy_id, uint16_t message_id)
-{
-  return (nfapi_nr_p7_message_header_t){.phy_id = phy_id, .message_id = message_id};
-}
-
-static void rx_func(processingData_L1_t *info)
-{
-  PHY_VARS_gNB *gNB = info->gNB;
-  int frame_rx = info->frame_rx;
-  int slot_rx = info->slot_rx;
-  nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
-
-  T(T_GNB_PHY_UL_TICK, T_INT(gNB->Mod_id), T_INT(frame_rx), T_INT(slot_rx));
-
-  // RX processing
-  nr_slot_type_t rx_slot_type = nr_slot_select(cfg, frame_rx, slot_rx);
-  if (SLOT_HAS_UL(rx_slot_type)) {
-    LOG_D(NR_PHY, "%d.%d Starting RX processing\n", frame_rx, slot_rx);
-
-    // UE-specific RX processing for subframe n
-    int phy_id = 0;
-    // Intentionally not zero-initialized: each indication fills only its used PDUs.
-    NR_UL_IND_t UL_INFO;
-    UL_INFO.uci_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_UCI_INDICATION);
-    UL_INFO.uci_ind.uci_list = UL_INFO.uci_pdu_list;
-    UL_INFO.crc_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_CRC_INDICATION);
-    UL_INFO.crc_ind.crc_list = UL_INFO.crc_pdu_list;
-    UL_INFO.rx_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_RX_DATA_INDICATION);
-    UL_INFO.rx_ind.pdu_list = UL_INFO.rx_pdu_list;
-    UL_INFO.srs_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_SRS_INDICATION);
-    UL_INFO.srs_ind.pdu_list = UL_INFO.srs_pdu_list;
-    UL_INFO.srs_toa_vendor_ext_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_SRS_TOA_VENDOR_EXTENSION_INDICATION);
-    UL_INFO.srs_toa_vendor_ext_ind.pdu_list = UL_INFO.srs_toa_vendor_ext_pdu_list;
-    // Do PRACH RU processing
-    UL_INFO.rach_ind.header = fapi_get_header(phy_id, NFAPI_NR_PHY_MSG_TYPE_RACH_INDICATION);
-    UL_INFO.rach_ind.pdu_list = UL_INFO.prach_pdu_indication_list;
-    UL_INFO.rach_ind.number_of_pdus = 0;
-    // even if processing is late, we might collect all PRACH
-    // the last PRACH's frame/slot is when all UE's appear to have accessed
-    prach_item_t p;
-    while (spsc_q_get(&gNB->prach_l1rx_queue, &p, sizeof(p)))
-      L1_nr_prach_procedures(gNB, &p, &UL_INFO.rach_ind);
-
-    if (UL_INFO.rach_ind.number_of_pdus > 0)
-      gNB->if_inst->nr_rach_indication(&UL_INFO.rach_ind);
-
-    // apply the rx signal rotation here
-    if (gNB->phase_comp) {
-      const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
-      const uint soffset = (slot_rx % RU_RX_SLOT_DEPTH) * fp->symbols_per_slot * fp->ofdm_symbol_size;
-      for (int aa = 0; aa < fp->nb_antennas_rx; aa++) {
-        for (int sym = 0; sym < fp->symbols_per_slot; sym++) {
-          c16_t *this_symbol = gNB->common_vars.rxdataF[aa] + soffset + sym * fp->ofdm_symbol_size;
-          apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
-                                                 fp->slots_per_subframe,
-                                                 fp->timeshift_symbol_rotation,
-                                                 this_symbol,
-                                                 fp->symbol_rotation[1],
-                                                 fp->N_RB_UL,
-                                                 slot_rx,
-                                                 sym);
-        }
-      }
-    }
-
-    // Call PHY Rx signal procedures
-    phy_procedures_gNB_uespec_RX(gNB,
-                                 frame_rx,
-                                 slot_rx,
-                                 &UL_INFO.uci_ind,
-                                 &UL_INFO.crc_ind,
-                                 &UL_INFO.rx_ind,
-                                 &UL_INFO.srs_ind,
-                                 &UL_INFO.srs_toa_vendor_ext_ind);
-
-    // Signal the ru_thread on completion of using rxdataF in this slot
-    notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->L1_rx_out, NULL);
-    processingData_L1_t *syncMsg = NotifiedFifoData(res);
-    syncMsg->gNB = gNB;
-    syncMsg->frame_rx = frame_rx;
-    syncMsg->slot_rx = slot_rx;
-    res->key = slot_rx;
-    LOG_D(NR_PHY, "Signaling completion for %d.%d (mod_slot %d) on L1_rx_out\n", frame_rx, slot_rx, slot_rx % RU_RX_SLOT_DEPTH);
-    pushNotifiedFIFO(&gNB->L1_rx_out, res);
-  }
-
-}
-
 static void nrL1_stats_reset(PHY_VARS_gNB *gNB, RU_t *ru)
 {
   reset_meas(&gNB->l1_tx_proc);
@@ -327,7 +216,7 @@ static size_t dump_L1_meas_stats(PHY_VARS_gNB *gNB, RU_t *ru, char *output, size
   const char *end = output + outputlen;
   output += print_meas_log_header(NULL, NULL, output, end - output, cpu_meas_enabled);
   output += print_meas_log(&gNB->l1_tx_proc, "L1 Tx job", NULL, NULL, output, end - output);
-  output += print_meas_log(&gNB->l1_rx_proc, "L1 Rx job", NULL, NULL, output, end - output);
+  output += print_meas_log(&gNB->l1_rx_proc, "L1 Rx slot", NULL, NULL, output, end - output);
   output += print_meas_log(&gNB->gnb_tx_procedures_stats,
                            "L1 gNB TX procedures",
                            NULL,
@@ -424,9 +313,7 @@ void init_gNB_Tpool(int inst)
   // ULSCH decoding threadpool
   initTpool(get_softmodem_params()->threadPoolConfig, &gNB->threadPool, cpumeas(CPUMEAS_GETSTATE));
 
-  // L1 RX result FIFO
-  initNotifiedFIFO(&gNB->resp_L1);
-  initNotifiedFIFO(&gNB->L1_rx_out);
+  init_gNB_rx_slots(gNB);
 
   // The MAC scheduler has to see every slot, so no TX slot is refused. Few can wait: the thread reading the radio waits
   // for a free UL slot buffer, and the TX job with the scheduler of a later slot starts the processing of an UL slot.
@@ -434,9 +321,6 @@ void init_gNB_Tpool(int inst)
   job_runner_init(&gNB->tx_jobs, &gNB->threadPool, 1, &sched_response, INT_MAX);
   job_runner_set_prio(&gNB->tx_jobs, TPOOL_PRIO_HIGH);
   gNB->sched_response = sched_response;
-
-  // create the RX thread responsible for RX processing start event (resp_L1 msg queue), then launch rx_func()
-  threadCreate(&gNB->L1_rx_thread, L1_rx_thread, (void *)gNB, "L1_rx_thread", gNB->L1_rx_thread_core, OAI_PRIORITY_RT_MAX);
 
   if (!IS_SOFTMODEM_NOSTATS)
     threadCreate(&proc->L1_stats_thread, nrL1_stats_thread, (void *)gNB, "L1_stats", -1, OAI_PRIORITY_RT_LOW);
@@ -446,10 +330,8 @@ void term_gNB_Tpool(int inst) {
   PHY_VARS_gNB *gNB = RC.gNB[inst];
   // no further TX slot: they start the RX ones
   job_runner_stop(&gNB->tx_jobs);
-  abortNotifiedFIFO(&gNB->resp_L1);
-  pthread_join(gNB->L1_rx_thread, NULL);
-  // after the L1 RX thread (its producer), before split7_thread, which may block in wait_free_rx_tti()
-  abortNotifiedFIFO(&gNB->L1_rx_out);
+  // before the end of split7_thread, which may wait for a free UL slot
+  stop_gNB_rx_slots(gNB);
 
   // the stats thread reads fhi72_transport->s7cfg
   pthread_join(gNB->proc.L1_stats_thread, NULL);
@@ -530,6 +412,7 @@ void init_gNB()
 void free_gNB_jobs(PHY_VARS_gNB *gNB)
 {
   job_runner_free(&gNB->tx_jobs);
+  free_gNB_rx_slots(gNB);
   free_and_zero(gNB->sched_response);
 }
 

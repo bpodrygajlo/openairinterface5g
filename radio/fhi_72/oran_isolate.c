@@ -17,11 +17,11 @@
 
 #include "common/ran_context.h"
 #include "common/utils/fsn.h"
-#include "common/utils/threadPool/task_ans.h"
 #include "common/utils/threadPool/task_step.h"
 #include "common/utils/system.h"
 #include "executables/softmodem-common.h"
-#include "executables/nr-softmodem.h" // gNB_push_tx_job(), wait_free_rx_tti()
+#include "executables/nr-softmodem.h" // gNB_push_tx_job()
+#include "executables/gnb_rx_slots.h"
 
 // include the following file for VERSIONX, version of xran lib, to print it during
 // startup. Only relevant for printing, if it ever makes problem, remove this
@@ -317,71 +317,91 @@ static oran_eth_state_t *oran_fhi72_configure(split7_config_t *s7cfg)
 
 typedef struct {
   fhi72_transport_t *transport;
-  PHY_VARS_gNB *gNB; // for prach_ru_queue/prach_l1rx_queue/gNB_push_tx_job
+  PHY_VARS_gNB *gNB; // for gNB_rx_slot_take()/gNB_push_tx_job()
   oran_eth_state_t *eth;
 } split7_thread_arg_t;
 
 typedef struct {
-  task_ans_t *ans;
   struct xran_buffer_list *dstcp, *prachdstdecomp; // of this antenna and slot
   int fft_size, ant_idx; // ant_idx: antenna index over all xran ports
   int32_t *rxdataF_ant; // slot position of this antenna in rxdataF
   const struct xran_ru_config *ru_conf;
   const struct xran_prach_config *prach_conf;
   int kbar; // see split7_config_t prach_kbar
-  int num_prach;
-  const prach_item_t **prach; // PRACH items of this slot expected on this xran port
+  int xran_port;
 } ul_up_job_t;
 
-static void ul_up_task(void *arg)
+/// U-plane reception of an UL slot
+typedef struct {
+  parallel_step_t step;
+  gNB_rx_slot_t *rx;
+  int num_jobs;
+  ul_up_job_t jobs[XRAN_PORTS_NUM * XRAN_MAX_ANTENNA_NR];
+  int mu;
+} ul_up_t;
+
+static void ul_up_task(void *arg, int item)
 {
-  ul_up_job_t *j = arg;
+  const ul_up_t *ul = arg;
+  const ul_up_job_t *j = &ul->jobs[item];
   xran_fh_rx_read_slot_ant(j->fft_size, j->dstcp, j->rxdataF_ant);
+}
+
+/// Copies a PRACH of the slot from the xran buffers
+static void read_prach(void *arg, prach_item_t *p)
+{
+  const ul_up_t *ul = arg;
+  const gNB_rx_input_t *in = gNB_rx_slot_input(ul->rx);
+  const int slots_per_sf = 1 << ul->mu;
   // hardcoded to use only the first PRACH occasion
-  for (int i = 0; i < j->num_prach; i++) {
-    const prach_item_t *p = j->prach[i];
+  for (int i = 0; i < ul->num_jobs; i++) {
+    const ul_up_job_t *j = &ul->jobs[i];
     // [ant_start, ant_start + nb_rx) -> very important when num_beams_period > 0
     const int a = j->ant_idx - p->ant_start;
     if (a < 0 || a >= p->nb_rx)
       continue;
-    xran_fh_rx_prach_read_slot_ant(j->ru_conf, j->prach_conf, j->kbar, j->prachdstdecomp, p->prach_buf[a][0]);
+    // PRACH occasion in a frame if and only if SFN % x == y, TS 38.211 Table 6.3.3.2-2/3/4
+    const nr_prach_info_t info = get_prach_info(j->xran_port);
+    if (in->frame % info.x == info.y
+        && xran_is_prach_slot(j->xran_port, in->slot / slots_per_sf, p->slot % slots_per_sf, ul->mu))
+      xran_fh_rx_prach_read_slot_ant(j->ru_conf, j->prach_conf, j->kbar, j->prachdstdecomp, p->prach_buf[a][0]);
+    else
+      LOG_W(HW, "[%d.%d] xran_port %d Expected PRACH reception of scheduled slot %d\n", in->frame, in->slot, j->xran_port, p->slot);
   }
-  completed_task_ans(j->ans);
 }
 
-/* Reads PUSCH and PRACH with one task per (xran port, antenna) on the RU thread pool, the last one
- * on this thread, then hands PRACH to L1. Only this thread consumes prach_ru_queue and produces
- * prach_l1rx_queue. */
-static void process_ul_data(int tti, int frame, int slot, PHY_VARS_gNB *gNB, struct xran_fh_init fh_init, struct xran_fh_config *fh_cfg, split7_config_t *s7cfg)
+static void ul_up_done(void *arg)
 {
-  prach_item_t prach[NUMBER_OF_NR_PRACH_MAX];
-  int num_prach = 0;
-  fsn_t now = {.f = frame, .s = slot, .mu = s7cfg->mu}; // assuming all RUs have the same numerology
-  while (num_prach < NUMBER_OF_NR_PRACH_MAX && get_next_nr_prach(&gNB->prach_ru_queue, &now, &prach[num_prach]))
-    num_prach++;
+  ul_up_t *ul = arg;
+  stop_single_meas(&gNB_rx_slot_input(ul->rx)->meas);
+  gNB_rx_slot_received(ul->rx);
+}
+
+/* Pushes the reading of PUSCH to the thread pool, with one item per (xran port, antenna). The last task
+ * hands the slot to L1. */
+static void process_ul_data(ul_up_t *ul,
+                            gNB_rx_slot_t *rx,
+                            int tti,
+                            struct xran_fh_init fh_init,
+                            struct xran_fh_config *fh_cfg,
+                            split7_config_t *s7cfg)
+{
+  gNB_rx_input_t *in = gNB_rx_slot_input(rx); // assuming all RUs have the same numerology
+  start_single_meas(&in->meas);
+  const int slot = in->slot;
+  ul->rx = rx;
+  ul->num_jobs = 0;
+  ul->mu = s7cfg->mu;
 
   const int buf_id = tti % XRAN_N_FE_BUF_LEN;
-  const prach_item_t *port_prach[XRAN_PORTS_NUM][NUMBER_OF_NR_PRACH_MAX];
-  ul_up_job_t jobs[XRAN_PORTS_NUM * XRAN_MAX_ANTENNA_NR];
-  int num_jobs = 0;
   for (int xran_port = 0; xran_port < fh_init.xran_ports; xran_port++) {
-    int num_port_prach = 0;
-    for (int i = 0; i < num_prach; i++) {
-      // PRACH occasion in a frame if and only if SFN % x == y, TS 38.211 Table 6.3.3.2-2/3/4
-      const nr_prach_info_t info = get_prach_info(xran_port);
-      const int slots_per_sf = 1 << s7cfg->mu;
-      if (frame % info.x == info.y && xran_is_prach_slot(xran_port, slot / slots_per_sf, prach[i].slot % slots_per_sf, s7cfg->mu))
-        port_prach[xran_port][num_port_prach++] = &prach[i];
-      else
-        LOG_W(HW, "[%d.%d] xran_port %d Expected PRACH reception of scheduled slot %d\n", frame, slot, xran_port, prach[i].slot);
-    }
     oran_buf_list_t *bufs = get_xran_buffers(xran_port);
     const int nb_ant = fh_cfg[xran_port].neAxcUl;
     const int fft_size = 1 << fh_cfg[xran_port].perMu[s7cfg->mu].nULFftSize;
     // same slot position in the RU_RX_SLOT_DEPTH ring as the L1 readers (e.g. nr_ulsch_demodulation.c)
     const int slot_offset = (slot % RU_RX_SLOT_DEPTH) * XRAN_NUM_OF_SYMBOL_PER_SLOT * fft_size;
     for (int ant_id = 0; ant_id < nb_ant; ant_id++)
-      jobs[num_jobs++] = (ul_up_job_t){.dstcp = &bufs->dstcp[ant_id][buf_id],
+      ul->jobs[ul->num_jobs++] = (ul_up_job_t){.dstcp = &bufs->dstcp[ant_id][buf_id],
                                        .prachdstdecomp = &bufs->prachdstdecomp[ant_id][buf_id],
                                        .fft_size = fft_size,
                                        .ant_idx = ant_id + xran_port * nb_ant,
@@ -389,23 +409,10 @@ static void process_ul_data(int tti, int frame, int slot, PHY_VARS_gNB *gNB, str
                                        .ru_conf = &fh_cfg[xran_port].ru_conf,
                                        .prach_conf = &fh_cfg[xran_port].perMu[s7cfg->mu].prach_conf,
                                        .kbar = s7cfg->prach_kbar,
-                                       .num_prach = num_port_prach,
-                                       .prach = port_prach[xran_port]};
+                                       .xran_port = xran_port};
   }
 
-  task_ans_t ans;
-  init_task_ans(&ans, num_jobs);
-  for (int i = 0; i < num_jobs; i++) {
-    jobs[i].ans = &ans;
-    pushTpool_batch(s7cfg->tpool, (task_t){.func = ul_up_task, .args = &jobs[i]}, i == num_jobs - 1);
-  }
-  join_task_ans(&ans);
-
-  for (int i = 0; i < num_prach; i++) {
-    // prach_l1rx_queue never full: emptied by rx_func() every slot
-    bool success = spsc_q_put(&gNB->prach_l1rx_queue, &prach[i], sizeof(prach[i]));
-    DevAssert(success);
-  }
+  parallel_step_push(&ul->step, s7cfg->tpool, ul->num_jobs, ul->num_jobs, ul_up_task, ul_up_done, ul);
 }
 
 /* @brief split 7.2 FH thread: starts xran, loads the LDPC coding library, then per slot reads UL data and
@@ -434,8 +441,7 @@ static void *split7_thread(void *param)
   } while (!oai_exit && w.tti != 0);
   LOG_I(HW, "SFN wrap: starting UL/DL processing\n");
 
-  // rxdataF slots still being read by L1 (rx_func() releases them through L1_rx_out)
-  bool rx_tti_busy[RU_RX_SLOT_DEPTH] = {false};
+  ul_up_t *ul_up = calloc_or_fail(RU_RX_SLOT_DEPTH, sizeof(*ul_up)); // of the slots in progress
   while (!oai_exit) {
     oai_xran_slot_t s;
     oai_xran_wait_slot(&s);
@@ -448,11 +454,11 @@ static void *split7_thread(void *param)
     LOG_D(HW, "Processing tti[%d] = frame[%d].slot[%d]\n", s.tti, frame, slot);
 
     if (SLOT_HAS_UL(s7cfg->slot_dir[slot])) {
-      if (!wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, frame, slot))
-        break; // L1_rx_out aborted: stopping
-      START_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
-      process_ul_data(s.tti, frame, slot, gNB, eth->fh_init, eth->fh_config, s7cfg);
-      STOP_MEAS_FULL_SLOT(&s7cfg->ul_up, s7cfg->slot_dir[slot], NR_UPLINK_SLOT);
+      ul_up_t *ul = &ul_up[slot % RU_RX_SLOT_DEPTH];
+      gNB_rx_slot_t *rx = gNB_rx_slot_take(gNB, frame, slot, read_prach, ul);
+      if (!rx)
+        break; // L1 stopped
+      process_ul_data(ul, rx, s.tti, eth->fh_init, eth->fh_config, s7cfg);
     }
 
     if ((frame & 0x7f) == 0 && slot == 0) {
@@ -467,12 +473,12 @@ static void *split7_thread(void *param)
       break; // L1 stopped
   }
 
+  gNB_rx_wait_front_end_idle(gNB); // reads the xran buffers
+  free(ul_up);
   trx_oran_stop(eth);
 
-  // wait until the L1 threads have stopped, then free LDPC
-  notifiedFIFO_elt_t *res;
-  while ((res = pullNotifiedFIFO(&gNB->L1_rx_out)) != NULL)
-    delNotifiedFIFO_elt(res);
+  // wait until L1 has stopped, then free LDPC
+  gNB_rx_wait_stopped(gNB);
   free_nrLDPC_coding_interface(&gNB->nrLDPC_coding_interface);
   gNB->nrLDPC_coding_interface = (nrLDPC_coding_interface_t){0}; // phy_free_nr_gNB(): nothing left to shut down
 

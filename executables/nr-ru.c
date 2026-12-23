@@ -47,6 +47,7 @@ static int DEFRUTPCORES[] = {-1,-1,-1,-1};
 #include <nfapi/oai_integration/vendor_ext.h>
 #include "executables/nr-softmodem-common.h"
 #include "executables/nr-softmodem.h"
+#include "executables/gnb_rx_slots.h"
 #include "radio/COMMON/gnb_fhi72_if.h"
 
 /*************************************************************/
@@ -548,76 +549,27 @@ int setup_RU_buffers(RU_t *ru)
   return(0);
 }
 
-/* @brief wait for the next RX TTI to be free
- *
- * Certain radios, e.g., RFsim, can run faster than real-time. This might
- * create problems, e.g., if RX and TX get too far from each other. This
- * function ensures that a maximum of 4 RX slots are processed at a time (and
- * not more than those four are started).
- *
- * Through the queue L1_rx_out, we are informed about completed RX jobs.
- * rx_tti_busy keeps track of individual slots that have been started; this
- * function blocks until the current frame/slot is completed, signaled through
- * a message.
- *
- * @param L1_rx_out the queue from which to read completed RX jobs
- * @param rx_tti_busy array to mark RX job completion
- * @param frame_rx the frame to wait for
- * @param slot_rx the slot to wait for
- */
-bool wait_free_rx_tti(notifiedFIFO_t *L1_rx_out, bool rx_tti_busy[RU_RX_SLOT_DEPTH], int frame_rx, int slot_rx)
+static void ru_read_prach(void *arg, prach_item_t *prach)
 {
-  int idx = slot_rx % RU_RX_SLOT_DEPTH;
-  if (rx_tti_busy[idx]) {
-    bool not_done = true;
-    LOG_D(NR_PHY, "%d.%d Waiting to access RX slot %d\n", frame_rx, slot_rx, idx);
-    // block and wait for frame_rx/slot_rx free from previous slot processing.
-    // as we can get other slots, we loop on the queue
-    while (not_done) {
-      notifiedFIFO_elt_t *res = pullNotifiedFIFO(L1_rx_out);
-      if (!res)
-        return false;
-      processingData_L1_t *info = NotifiedFifoData(res);
-      LOG_D(NR_PHY, "%d.%d Got access to RX slot %d.%d (%d)\n", frame_rx, slot_rx, info->frame_rx, info->slot_rx, idx);
-      rx_tti_busy[info->slot_rx % RU_RX_SLOT_DEPTH] = false;
-      if ((info->slot_rx % RU_RX_SLOT_DEPTH) == idx)
-        not_done = false;
-      delNotifiedFIFO_elt(res);
-    }
-  }
-  // set the tti to busy: the caller will process this slot now
-  rx_tti_busy[idx] = true;
-  return true;
+  const RU_t *ru = arg;
+  rx_nr_prach_ru(prach, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, ru->gNB_list[0]->enable_analog_das);
 }
 
-/* @brief RX slot processing: front-end (DFT), scope copy and PRACH extraction */
-static void ru_rx_slot(RU_t *ru, PHY_VARS_gNB *gNB, int frame_rx, int slot_rx)
+/* @brief end of the front-end of an RX slot */
+static void ru_rx_slot_done(void *arg)
 {
-  ru->feprx(ru, slot_rx);
-
-  LOG_D(NR_PHY, "Setting %d.%d (%d) to busy\n", frame_rx, slot_rx, slot_rx % RU_RX_SLOT_DEPTH);
-  LOG_D(PHY, "RU proc: frame_rx = %d, tti_rx = %d\n", frame_rx, slot_rx);
+  gNB_rx_slot_t *rx = arg;
+  gNB_rx_input_t *in = gNB_rx_slot_input(rx);
+  stop_single_meas(&in->meas);
+  PHY_VARS_gNB *gNB = RC.gNB[0];
   gNBscopeCopy(gNB,
                gNBRxdataF,
-               ru->common.rxdataF[0],
+               gNB->common_vars.rxdataF[0],
                sizeof(c16_t),
                1,
                gNB->frame_parms.samples_per_slot_wCP,
-               slot_rx * gNB->frame_parms.samples_per_slot_wCP);
-
-  if (ru->common.rxdata) { // PRACH extraction needs time-domain samples
-    fsn_t now = {.f = frame_rx, .s = slot_rx, .mu = ru->nr_frame_parms->numerology_index};
-    prach_item_t p;
-    while (get_next_nr_prach(&gNB->prach_ru_queue, &now, &p)) {
-      // need to extract RACH data for later processing by rx_nr_prach()
-      rx_nr_prach_ru(&p, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, gNB->enable_analog_das);
-      bool success = spsc_q_put(&gNB->prach_l1rx_queue, &p, sizeof(p));
-      // assume prach_l1rx_queue never full: prach_ru_queue filled at
-      // constant pace, but prach_l1rx_queue emptied as fast as possible,
-      // see rx_func()
-      DevAssert(success);
-    }
-  }
+               in->slot * gNB->frame_parms.samples_per_slot_wCP);
+  gNB_rx_slot_received(rx);
 }
 
 void *ru_thread(void *param)
@@ -631,7 +583,7 @@ void *ru_thread(void *param)
   int                frame    = 1023;
   char               threadname[40];
 
-  bool rx_tti_busy[RU_RX_SLOT_DEPTH] = {false};
+  nr_feprx_t front_end[RU_RX_SLOT_DEPTH]; // of the slots in progress
 
   // set default return value
   ru_thread_status = 0;
@@ -702,14 +654,25 @@ void *ru_thread(void *param)
     // do RX front-end processing (frequency-shift, dft) if needed
     nr_slot_type_t slot_type = nr_slot_select(&ru->config, proc->frame_rx, proc->tti_rx);
     if (SLOT_HAS_UL(slot_type)) {
-      if (!wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, proc->frame_rx, proc->tti_rx))
-        break; // nothing to wait for: we have to stop
-      ru_rx_slot(ru, gNB, proc->frame_rx, proc->tti_rx);
+      gNB_rx_slot_t *rx = gNB_rx_slot_take(gNB, proc->frame_rx, proc->tti_rx, ru_read_prach, ru);
+      if (!rx)
+        break; // L1 stopped
+      gNB_rx_input_t *in = gNB_rx_slot_input(rx);
+      start_single_meas(&in->meas);
+      nr_feprx_start(&front_end[proc->tti_rx % RU_RX_SLOT_DEPTH],
+                     ru,
+                     proc->tti_rx,
+                     ru_rx_slot_done,
+                     rx);
     }
 
     if (!gNB_push_tx_job(gNB, proc->frame_tx, proc->tti_tx, proc->frame_rx, proc->tti_rx, proc->timestamp_tx))
       break; // L1 stopped
+
+    // rxdata holds a frame, and a PRACH spans up to a few slots: no sample is overwritten before it is used
+    gNB_rx_wait_front_end(gNB, fp->slots_per_frame / 2);
   }
+  gNB_rx_wait_front_end_idle(gNB); // front_end is on the stack
 
   ru_thread_status = 0;
   return &ru_thread_status;
@@ -836,7 +799,7 @@ void kill_NR_RU_proc(int inst) {
   pthread_mutex_unlock(proc->mutex_fep);
 
   /* Join the RU thread BEFORE aborting the RU thread pool: ru_thread() is a
-   * producer of that pool (nr_fep_tp()/feptx push tasks on every UL/DL slot).
+   * producer of that pool (nr_feprx_start() pushes tasks on every UL/DL slot).
    * abortTpool() frees the pool's queues, so a push from ru_thread() after
    * that point races a destroyed mutex (EINVAL) and asserts. oai_exit is
    * already set at this point and the RF reads are non-blocking, so the join
@@ -850,7 +813,6 @@ void kill_NR_RU_proc(int inst) {
   if (ru->threadPool)
     abortTpool(ru->threadPool);
   if (ru->if_south != REMOTE_IF4p5) {
-    abortNotifiedFIFO(ru->respfeprx);
     abortNotifiedFIFO(ru->respfeptx);
   }
 
@@ -871,7 +833,6 @@ static void init_split8(RU_t *ru)
   switch (ru->if_south) {
     case LOCAL_RF:   // this is an RU with integrated RF (RRU, gNB)
       AssertFatal(ru->function == gNodeB_3GPP, "ru->function %d not supported for LOCAL_RF\n", ru->function);
-      ru->feprx = nr_fep_tp; // this is frequency-shift + DFTs
       ru->feptx_prec = NULL;
       ru->nr_start_if = NULL; // no if interface
       ru->fh_south_in = rx_rf; // local synchronous RF RX
@@ -883,7 +844,6 @@ static void init_split8(RU_t *ru)
       break;
 
     case REMOTE_IF5: // the remote unit is IF5 RRU
-      ru->feprx = nr_fep_tp; // this is frequency-shift + DFTs
       ru->feptx_prec = NULL; // need to do transmit Precoding + IDFTs
       ru->fh_south_in = fh_if5_south_in; // synchronous IF5 reception
       ru->fh_south_out = fh_if5_south_out; // synchronous IF5 transmission
@@ -899,9 +859,6 @@ static void init_split8(RU_t *ru)
   } // switch on interface type
 
   init_ru_tpool(ru);
-  // FEP RX result FIFO
-  ru->respfeprx = malloc(sizeof(notifiedFIFO_t));
-  initNotifiedFIFO(ru->respfeprx);
   // FEP TX result FIFO
   ru->respfeptx = malloc(sizeof(notifiedFIFO_t));
   initNotifiedFIFO(ru->respfeptx);

@@ -58,4 +58,13 @@ void parallel_step_start(parallel_step_t *s,
                          void (*done)(void *arg),
                          void *arg);
 
+/// The same, without a part in the calling thread, e.g. one that only reads a device. tpool is not NULL.
+void parallel_step_push(parallel_step_t *s,
+                        tpool_t *tpool,
+                        int num_items,
+                        int num_tasks,
+                        void (*run)(void *arg, int item),
+                        void (*done)(void *arg),
+                        void *arg);
+
 #endif

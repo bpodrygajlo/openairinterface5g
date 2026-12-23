@@ -6,6 +6,7 @@
  * \brief Implementation of RU procedures
  */
 
+#include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/defs_gNB.h"
 #include "common/platform_types.h"
 #include "nr/nr_common.h"
@@ -156,68 +157,48 @@ void nr_feptx_start(RU_t *ru, int slot, void (*done)(void *done_arg), void *done
   parallel_step_start(&ru->feptx.step, ru->threadPool, num_items, num_items, nr_feptx, nr_feptx_done, ru);
 }
 
-// core RX FEP routine, called by threads in RU thread-pool
-void nr_fep(void *arg)
+/// Symbols of an antenna
+static void nr_feprx_item(void *arg, int item)
 {
-  feprx_cmd_t *feprx_cmd = (feprx_cmd_t *)arg;
-  int slot = feprx_cmd->slot;
-  int startSymbol = feprx_cmd->startSymbol;
-  int endSymbol = feprx_cmd->endSymbol;
-
-  const NR_DL_FRAME_PARMS *fp = feprx_cmd->fp;
-  for (int l = startSymbol; l <= endSymbol; l++) {
+  const nr_feprx_t *f = arg;
+  const RU_t *ru = f->ru;
+  const NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
+  const int nb_rx = nr_get_num_rx_bb(&ru->config);
+  const int aid = item % nb_rx;
+  const int part = item / nb_rx;
+  const int symbols_per_part = fp->symbols_per_slot / f->num_parts;
+  const int start_symbol = part * symbols_per_part;
+  const int end_symbol = part == f->num_parts - 1 ? fp->symbols_per_slot : start_symbol + symbols_per_part;
+  const int rxdataF_offset = (f->slot % RU_RX_SLOT_DEPTH) * fp->symbols_per_slot * fp->ofdm_symbol_size;
+  c16_t *rxdataF = (c16_t *)&ru->common.rxdataF[aid][rxdataF_offset];
+  for (int l = start_symbol; l < end_symbol; l++) {
     // OFDM Demod + FFT-shift
     nr_symbol_fep_ul_shifted(fp,
-                             feprx_cmd->rxdata,
-                             &feprx_cmd->rxdataF[l * fp->ofdm_symbol_size],
+                             (const c16_t *)ru->common.rxdata[aid],
+                             &rxdataF[l * fp->ofdm_symbol_size],
                              l,
-                             slot,
-                             feprx_cmd->sample_offet);
+                             f->slot,
+                             ru->N_TA_offset);
   }
-
-  completed_task_ans(feprx_cmd->ans);
 }
 
-// RU RX FEP using thread-pool
-void nr_fep_tp(RU_t *ru, int slot)
+static void nr_feprx_done(void *arg)
 {
-  int nbfeprx = 0;
-  start_meas(&ru->ofdm_demod_stats);
+  nr_feprx_t *f = arg;
+  f->done(f->done_arg);
+}
 
-  NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-  int nt = nr_get_num_rx_bb(&ru->config);
-  int tasks_per_slot = (ru->half_slot_parallelization > 0) ? 2 : 1;
-  size_t const sz = nt * tasks_per_slot;
-  feprx_cmd_t arr[sz];
-  task_ans_t ans;
-  init_task_ans(&ans, sz);
-  int rxdataF_offset = (slot % RU_RX_SLOT_DEPTH) * fp->symbols_per_slot * fp->ofdm_symbol_size;
-
-  int symbols_per_task = fp->symbols_per_slot / tasks_per_slot;
-
-  for (int task_idx = 0; task_idx < tasks_per_slot; task_idx++) {
-    int start_symbol = task_idx * symbols_per_task;
-    int end_symbol = (task_idx + 1) * symbols_per_task - 1;
-    if (task_idx == tasks_per_slot - 1)
-      end_symbol = fp->symbols_per_slot - 1;
-
-    for (int aid = 0; aid < nt; aid++) {
-      feprx_cmd_t *feprx_cmd = &arr[nbfeprx];
-      feprx_cmd->ans = &ans;
-      feprx_cmd->fp = fp;
-      feprx_cmd->slot = ru->proc.tti_rx;
-      feprx_cmd->startSymbol = start_symbol;
-      feprx_cmd->endSymbol = end_symbol;
-      feprx_cmd->rxdata = (const c16_t *)ru->common.rxdata[aid];
-      feprx_cmd->rxdataF = (c16_t *)&ru->common.rxdataF[aid][rxdataF_offset];
-      feprx_cmd->sample_offet = ru->N_TA_offset;
-
-      task_t t = {.func = nr_fep, .args = feprx_cmd};
-      pushTpool(ru->threadPool, t);
-      nbfeprx++;
-    }
-  }
-  join_task_ans(&ans);
-
-  stop_meas(&ru->ofdm_demod_stats);
+void nr_feprx_start(nr_feprx_t *f,
+                    RU_t *ru,
+                    int slot,
+                    void (*done)(void *done_arg),
+                    void *done_arg)
+{
+  f->ru = ru;
+  f->slot = slot;
+  f->done = done;
+  f->done_arg = done_arg;
+  f->num_parts = ru->half_slot_parallelization > 0 ? 2 : 1;
+  const int num_items = nr_get_num_rx_bb(&ru->config) * f->num_parts;
+  parallel_step_push(&f->step, ru->threadPool, num_items, num_items, nr_feprx_item, nr_feprx_done, f);
 }

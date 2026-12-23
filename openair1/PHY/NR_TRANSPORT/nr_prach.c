@@ -213,14 +213,11 @@ void init_nr_prach(PHY_VARS_gNB *gNB)
   bool ret;
   ret = spsc_q_alloc(&gNB->prach_ru_queue, num_prach, sizeof(prach_item_t));
   DevAssert(ret);
-  ret = spsc_q_alloc(&gNB->prach_l1rx_queue, num_prach, sizeof(prach_item_t));
-  DevAssert(ret);
 }
 
 void reset_nr_prach(PHY_VARS_gNB *gNB)
 {
   spsc_q_free(&gNB->prach_ru_queue);
-  spsc_q_free(&gNB->prach_l1rx_queue);
 }
 
 void free_nr_prach_entry(prach_item_t *p)
@@ -256,8 +253,7 @@ bool get_next_nr_prach(spsc_q_t *q, const fsn_t *now, prach_item_t *p)
 }
 
 /* PRBs/symbols of a PRACH occasion: the preambles must not be counted as noise in the I0 measurement of the UL slots it
-   covers. Called from L1_nr_prach_procedures(), in the L1 RX thread as phy_procedures_gNB_uespec_RX() that reads it. The RU
-   queues the occasion once its last slot is received, before the L1 RX job of this slot: the earlier slots of a long
+   covers. Called in slot order, before the measurement of the last slot of the occasion: the earlier slots of a long
    format are already measured */
 void nr_prach_rb_mask_update(PHY_VARS_gNB *gNB, const prach_item_t *prach)
 {

@@ -150,7 +150,7 @@ typedef struct {
   /// Pointer to the payload (38.212 V15.4.0 section 5.1)
   uint8_t *b;
 #ifdef LDPC_CUDA
-  /// Decoded code blocks, in GPU mapped memory (otherwise on the stack of nr_ulsch_decoding())
+  /// Decoded code blocks, in GPU mapped memory (otherwise in nr_pusch_buffers_t)
   uint8_t *c;
 #endif
   /// Number of bits in each code block (38.212 V15.4.0 section 5.2.2)
@@ -256,7 +256,7 @@ typedef struct {
 
 typedef struct NR_gNB_PUSCH_s {
   /// The channel estimates, the compensated signal, log2_maxh and ul_valid_re_per_slot are only used by the sidelink receiver
-  /// of the UE, where the PSSCH reuses this structure: the gNB keeps them local to nr_rx_pusch_group_tp() and never allocates them
+  /// of the UE, where the PSSCH reuses this structure: the gNB keeps them in nr_pusch_rx_t and never allocates them
   /// \brief Hold the channel estimates in frequency domain based on DRS.
   /// - first index: rx antenna id [0..nb_antennas_rx[
   /// - second index: ? [0..12*N_RB_UL*frame_parms->symbols_per_tti[
@@ -278,8 +278,8 @@ typedef struct NR_gNB_PUSCH_s {
   uint32_t ulsch_noise_power[8];
   /// total noise over antennas
   uint32_t ulsch_noise_power_tot;
-  /// LLRs of the slot being processed: data, ACK, CSI part 1 and 2, slices of gNB->pusch_llr_pool set by
-  /// nr_rx_pusch_group_tp(), valid during phy_procedures_gNB_uespec_RX()
+  /// LLRs of the slot being processed: data, ACK, CSI part 1 and 2, slices of the buffer of the
+  /// reception, valid until its end
   int16_t *ulsch_llrs;
 #ifdef LDPC_CUDA
   /// \brief llr values link to device memory
@@ -400,7 +400,6 @@ typedef struct PHY_VARS_gNB_s {
 
   NR_gNB_COMMON common_vars;
   spsc_q_t prach_ru_queue;
-  spsc_q_t prach_l1rx_queue;
   /// PRACH PRBs/symbols per UL slot (indexed by absolute slot modulo NR_PRACH_RB_MASK_SLOTS)
   nr_prach_rb_mask_t prach_rb_mask[NR_PRACH_RB_MASK_SLOTS];
   // TODO: can we remove c from NR_gNB_DLSCH_t and put it on the stack?
@@ -408,16 +407,13 @@ typedef struct PHY_VARS_gNB_s {
   /// PDSCH generation of the TX slot in progress
   struct nr_pdsch_tx_s *pdsch_tx;
   NR_gNB_PUSCH *pusch_vars;
-  /// LLRs of all the PUSCH of the slot being processed, sliced per PUSCH: a stack array of
-  /// phy_procedures_gNB_uespec_RX(), sized by the PUSCH of the slot, NULL out of it; or a buffer allocated by
-  /// init_nr_gNB_pusch_llr_pool(), kept after the call (GPU mapped memory, simulators reading the LLRs): not NULL
-  /// out of the call
+  /// LLRs of the PUSCH in GPU mapped memory, or kept for a simulator that reads them: then only one slot at a time.
+  /// NULL: each reception has its buffer (nr_pusch_buffers_t).
   int16_t *pusch_llr_pool;
 #ifdef LDPC_CUDA
   int16_t *pusch_llr_pool_dev;
 #endif
   int pusch_llr_pool_size;
-  int pusch_llr_pool_used;
   spsc_q_t pucch_queue;
   spsc_q_t pusch_queue;
   spsc_q_t srs_queue;
@@ -506,11 +502,11 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t pucch01_proc_rx;
   time_stats_t pucch23_proc_rx;
 
-  notifiedFIFO_t resp_L1;
   /// TX slots: one at a time and in order, for the MAC scheduler, the buffers of the slot and the TX write
   job_runner_t tx_jobs;
   struct NR_Sched_Rsp *sched_response;
-  notifiedFIFO_t L1_rx_out;
+  /// UL slots in progress, see gnb_rx_slots.h
+  struct gNB_rx_slots_s *rx_slots;
   tpool_t threadPool;
   /// REs per task of the PDSCH and PUSCH processing, 0: NR_RE_PER_TASK
   int re_per_task;
@@ -518,8 +514,8 @@ typedef struct PHY_VARS_gNB_s {
   int num_pusch_symbols_per_thread;
   int num_pdsch_symbols_per_thread;
   int dmrs_num_antennas_per_thread;
-  pthread_t L1_rx_thread;
-  int L1_rx_thread_core;
+  /// PUSCH receptions in parallel
+  int num_parallel_rx_slots;
   void *scopeData;
 } PHY_VARS_gNB;
 
@@ -586,14 +582,6 @@ union ldpcReqUnion {
   uint64_t p;
 };
 
-typedef struct processingData_L1 {
-  int frame_rx;
-  int slot_rx;
-  openair0_timestamp_t timestamp_tx;
-  PHY_VARS_gNB *gNB;
-  notifiedFIFO_elt_t *elt;
-} processingData_L1_t;
-
 typedef struct processingData_L1tx {
   int frame;
   int slot;
@@ -603,9 +591,4 @@ typedef struct processingData_L1tx {
   PHY_VARS_gNB *gNB;
 } processingData_L1tx_t;
 
-typedef struct processingData_L1rx {
-  int frame_rx;
-  int slot_rx;
-  PHY_VARS_gNB *gNB;
-} processingData_L1rx_t;
 #endif

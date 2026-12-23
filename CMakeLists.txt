@@ -1833,6 +1833,7 @@ add_executable(nr-softmodem
   ${nr_rrc_h}
   ${s1ap_h}
   ${OPENAIR_DIR}/executables/nr-gnb.c
+  ${OPENAIR_DIR}/executables/gnb_rx_slots.c
   ${OPENAIR_DIR}/executables/nr-ru.c
   ${OPENAIR_DIR}/executables/nr-softmodem.c
   ${OPENAIR_DIR}/common/utils/lte/ue_power.c

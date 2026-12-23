@@ -14,17 +14,18 @@ static void run_items(void *arg)
   task_step_completed(&s->step);
 }
 
-void parallel_step_start(parallel_step_t *s,
-                         tpool_t *tpool,
-                         int num_items,
-                         int num_tasks,
-                         void (*run)(void *arg, int item),
-                         void (*done)(void *arg),
-                         void *arg)
+/// Returns the number of tasks to run, 0 if there is nothing to do
+static int init_parallel_step(parallel_step_t *s,
+                              const tpool_t *tpool,
+                              int num_items,
+                              int num_tasks,
+                              void (*run)(void *arg, int item),
+                              void (*done)(void *arg),
+                              void *arg)
 {
   if (num_items <= 0) {
     done(arg);
-    return;
+    return 0;
   }
   num_tasks = min(num_tasks, min(num_items, tpool ? tpool->len_thr : 0));
   num_tasks = max(num_tasks, 1);
@@ -33,10 +34,42 @@ void parallel_step_start(parallel_step_t *s,
   s->num_items = num_items;
   s->next_item = 0;
   task_step_init(&s->step, num_tasks, done, arg);
+  return num_tasks;
+}
+
+static void push_items(parallel_step_t *s, tpool_t *tpool, int num_tasks)
+{
+  if (num_tasks <= 0)
+    return;
   task_t tasks[num_tasks];
   for (int i = 0; i < num_tasks; i++)
     tasks[i] = (task_t){.func = run_items, .args = s};
-  if (num_tasks > 1)
-    pushTpool_many(tpool, tasks, num_tasks - 1);
+  pushTpool_many(tpool, tasks, num_tasks);
+}
+
+void parallel_step_start(parallel_step_t *s,
+                         tpool_t *tpool,
+                         int num_items,
+                         int num_tasks,
+                         void (*run)(void *arg, int item),
+                         void (*done)(void *arg),
+                         void *arg)
+{
+  num_tasks = init_parallel_step(s, tpool, num_items, num_tasks, run, done, arg);
+  if (num_tasks == 0)
+    return;
+  push_items(s, tpool, num_tasks - 1);
   run_items(s);
+}
+
+void parallel_step_push(parallel_step_t *s,
+                        tpool_t *tpool,
+                        int num_items,
+                        int num_tasks,
+                        void (*run)(void *arg, int item),
+                        void (*done)(void *arg),
+                        void *arg)
+{
+  num_tasks = init_parallel_step(s, tpool, num_items, num_tasks, run, done, arg);
+  push_items(s, tpool, num_tasks);
 }
