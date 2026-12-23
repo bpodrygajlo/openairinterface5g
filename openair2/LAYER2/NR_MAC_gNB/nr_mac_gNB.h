@@ -393,6 +393,9 @@ typedef struct {
   /// Max prach length in slots
   int prach_len;
   nr_prach_info_t prach_info;
+  /// valid time-domain PRACH occasions of a configuration period, numbered as the UE does
+  nr_prach_time_occasion_t *prach_time_occ;
+  int num_prach_time_occ;
   /// PCCH SDU queue (one spsc_q per common-channel context)
   spsc_q_t pcch_queue;
 } NR_COMMON_channels_t;

@@ -25,6 +25,7 @@
 
 #include "T.h"
 #include "uper_encoder.h"
+#include "NR_asn_constant.h"
 
 #include "SIMULATION/TOOLS/sim.h" // for taus
 
@@ -3404,18 +3405,14 @@ void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t f
   int n_slots_frame = cell->frame_structure.numb_slots_frame;
 
   UE_info->sched_csirs = 0;
+  // A CSI-RS resource is common to the UEs of a BWP that have it, so it is sent once per BWP. Paired
+  // SSBs put the resources of two beams in one slot (get_csiMeasConfig()), hence once per resource.
+  bool resource_sent[2][NR_maxNrofNZP_CSI_RS_Resources] = {0};
 
   FOR_EACH_CONNECTED_UE(UE_info, UE) {
     if (UE->pcell != cell)
       continue;
     NR_UE_DL_BWP_t *dl_bwp = &UE->current_DL_BWP;
-
-    // CSI-RS is common to all UEs in a given BWP
-    // therefore we need to schedule only once per BWP
-    // the following condition verifies if CSI-RS
-    // has been already scheduled in this BWP
-    if (UE_info->sched_csirs & (1 << dl_bwp->bwp_id))
-      continue;
     NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
     if (nr_timer_is_active(&sched_ctrl->transm_interrupt))
       continue;
@@ -3481,14 +3478,29 @@ void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t f
 
           if (!is_periodic_occasion(frame, slot, n_slots_frame, period, offset))
             continue;
-
-          LOG_D(NR_MAC,"Scheduling CSI-RS in frame %d slot %d Resource ID %ld\n", frame, slot, nzpcsi->nzp_CSI_RS_ResourceId);
-          NR_beam_alloc_t beam_csi = beam_allocation_procedure(&cell->beam_info, frame, slot, UE->UE_beam_index, n_slots_frame);
-          AssertFatal(beam_csi.idx >= 0, "Cannot allocate CSI-RS in any available beam\n");
-          uint16_t *vrb_map = cell->common_channels.vrb_map[beam_csi.idx];
+          const long res_id = nzpcsi->nzp_CSI_RS_ResourceId;
+          if (res_id >= NR_maxNrofNZP_CSI_RS_Resources || resource_sent[csires->bwp_Id][res_id])
+            continue;
+          resource_sent[csires->bwp_Id][res_id] = true;
+          // the UE expects the resource in this slot: PDSCH leaves its symbols free even if it is not sent
           UE_info->sched_csirs |= (1 << dl_bwp->bwp_id);
 
-          const uint16_t fapi_beam = convert_to_fapi_beam(UE->UE_beam_index, &cell->beam_info);
+          // get_csiMeasConfig() keys the resource by the SSB it goes with and puts it in that SSB's slot: send
+          // it on that SSB's beam, which the slot has room for. That is the UE's beam, except between a beam
+          // switch and the reconfiguration that moves the resource.
+          int csi_beam = UE->UE_beam_index;
+          if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE && res_id < MAX_NUM_OF_SSB
+              && cell->beam_index_list[res_id] >= 0)
+            csi_beam = cell->beam_index_list[res_id];
+          LOG_D(NR_MAC, "Scheduling CSI-RS in frame %d slot %d Resource ID %ld beam %d\n", frame, slot, res_id, csi_beam);
+          NR_beam_alloc_t beam_csi = beam_allocation_procedure(&cell->beam_info, frame, slot, csi_beam, n_slots_frame);
+          if (beam_csi.idx < 0) {
+            LOG_W(NR_MAC, "%d.%d: no beam left for CSI-RS resource %ld (beam %d), not sent\n", frame, slot, res_id, csi_beam);
+            continue;
+          }
+          uint16_t *vrb_map = cell->common_channels.vrb_map[beam_csi.idx];
+
+          const uint16_t fapi_beam = convert_to_fapi_beam(csi_beam, &cell->beam_info);
           const nr_pdsch_AntennaPorts_t *p = &cell->radio_config.pdsch_AntennaPorts;
           int num_max_csi_ports = p->N1 * p->N2 * p->XP;
           nfapi_nr_dl_tti_request_pdu_t *dl_tti_csirs_pdu = &dl_req->dl_tti_pdu_list[dl_req->nPDUs];
@@ -3970,7 +3982,9 @@ int beam_selection_procedures(nr_cell_sched_t *cell, NR_UE_info_t *UE)
     if (get_beam_from_ssbidx(cell, rsrp_report->r[k].resource_id) == UE->UE_beam_index)
       current_rsrp = rsrp_report->r[k].RSRP;
   }
-  int gap = (current_rsrp == INT_MAX) ? INT_MAX : best_rsrp - current_rsrp; // not in report -> force fastest switch
+  // not in the report: the current beam is at most as strong as the weakest reported one, which bounds the gap
+  // from below (0 with a single reported beam: no evidence that the current beam is weaker at all)
+  const int gap = best_rsrp - (current_rsrp != INT_MAX ? current_rsrp : rsrp_report->r[rsrp_report->nb - 1].RSRP);
 
   if (best_beam == hyst->candidate_beam_index)
     hyst->consecutive_count++;

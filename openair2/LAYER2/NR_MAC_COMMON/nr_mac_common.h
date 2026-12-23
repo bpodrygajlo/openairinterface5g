@@ -258,6 +258,36 @@ uint16_t get_rb_bwp_dci(nr_dci_format_t format,
 
 void find_aggregation_candidates(int *aggregation_level, int *nr_of_candidates, const NR_SearchSpace_t *ss, int L);
 
+/// A time-domain PRACH occasion of a PRACH configuration period
+typedef struct {
+  int frame_idx; ///< 0: in the frames with SFN mod x = y, 1: with SFN mod x = y2
+  int slot;
+  int start_symbol;
+  int format; ///< format of this occasion: the second one of A1/B1, A2/B2 or A3/B3 for the last occasion of a slot
+} nr_prach_time_occasion_t;
+
+/// Upper bound of nr_get_prach_time_occasions()
+int nr_prach_max_time_occasions(const nr_prach_info_t *info);
+
+/**
+ * @brief The valid time-domain PRACH occasions of a PRACH configuration period, in time order
+ *
+ * TS 38.213 §8.1 numbers the PRACH occasions of a configuration period in frequency, then time within a slot,
+ * then slot order, counting an occasion only if its slot is UL, or its symbols are UL in a mixed slot. Occasion
+ * i of the list has frequency occasions i * msg1-FDM to (i + 1) * msg1-FDM - 1. UE and gNB both number from it.
+ * @param info PRACH configuration
+ * @param mu PRACH numerology
+ * @param fs frame structure
+ * @param max size of occ, at least nr_prach_max_time_occasions()
+ * @param occ filled with the occasions
+ * @return number of occasions
+ */
+int nr_get_prach_time_occasions(const nr_prach_info_t *info,
+                                int mu,
+                                const frame_structure_t *fs,
+                                int max,
+                                nr_prach_time_occasion_t *occ);
+
 bool get_nr_prach_sched_from_info(nr_prach_info_t info,
                                   int config_index,
                                   int frame,

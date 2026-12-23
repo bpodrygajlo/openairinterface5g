@@ -1680,6 +1680,57 @@ uint16_t get_nr_prach_format_from_index(uint8_t index, uint32_t pointa, uint8_t 
   }
 }
 
+int nr_prach_max_time_occasions(const nr_prach_info_t *info)
+{
+  return (info->y2 == -1 ? 1 : 2) * info->N_RA_sfn * info->N_RA_slot * info->N_t_slot;
+}
+
+// PRACH symbols [start, end) in a mixed slot are valid if they are UL
+static bool prach_fits_mixed_slot(const frame_structure_t *fs, int slot, int start, int end)
+{
+  if (!is_mixed_slot(slot, fs))
+    return true;
+  const tdd_bitmap_t *bitmap = &fs->period_cfg.tdd_slot_bitmap[slot % fs->numb_slots_period];
+  return bitmap->num_ul_symbols > 0 && start >= NR_SYMBOLS_PER_SLOT - bitmap->num_ul_symbols && end <= NR_SYMBOLS_PER_SLOT;
+}
+
+int nr_get_prach_time_occasions(const nr_prach_info_t *info,
+                                int mu,
+                                const frame_structure_t *fs,
+                                int max,
+                                nr_prach_time_occasion_t *occ)
+{
+  // the tables give subframes (60 kHz slots in FR2); at 30 and 120 kHz each holds N_RA_slot PRACH slots, the
+  // odd one if only one (TS 38.211 §5.3.2)
+  const bool two_slots = mu == 1 || mu == 3;
+  const int prach_slots = two_slots ? info->N_RA_slot : 1;
+  const int n_frames = info->y2 == -1 ? 1 : 2;
+  int n = 0;
+  for (int f = 0; f < n_frames; f++) {
+    int sf = 0;
+    for (int s = 0; s < info->N_RA_sfn; s++, sf++) {
+      while (((info->s_map >> sf) & 1) == 0)
+        sf++;
+      for (int i = 0; i < prach_slots; i++) {
+        const int slot = (two_slots ? sf * 2 : sf) + (two_slots && (info->format & 0xff) > 3 && prach_slots == 1 ? 1 : i);
+        if (!is_ul_slot(slot, fs))
+          continue;
+        for (int t = 0; t < info->N_t_slot; t++) {
+          int format = info->format >> 8;
+          if (t != info->N_t_slot - 1 || format == 0xff)
+            format = info->format & 0xff;
+          const int start = info->start_symbol + t * info->N_dur;
+          if (fs->frame_type == TDD && !prach_fits_mixed_slot(fs, slot, start, start + info->N_dur))
+            continue;
+          AssertFatal(n < max, "more than %d PRACH occasions in a configuration period\n", max);
+          occ[n++] = (nr_prach_time_occasion_t){.frame_idx = f, .slot = slot, .start_symbol = start, .format = format};
+        }
+      }
+    }
+  }
+  return n;
+}
+
 bool get_nr_prach_sched_from_info(nr_prach_info_t info,
                                   int config_index,
                                   int frame,

@@ -76,6 +76,24 @@ static nr_rapid_check_t check_rapid_for_prach_occasion(nr_cell_sched_t *cell, ui
   return check;
 }
 
+// PRACH occasion ID (TS 38.213 §8.1) of frequency occasion fdm_index of the PRACH occasion starting at
+// start_symbol of slot in frame, -1 if that is not a valid PRACH occasion
+static int get_prach_occasion_id(const NR_COMMON_channels_t *cc, int fdm, frame_t frame, int slot, int start_symbol, int fdm_index)
+{
+  const nr_prach_info_t *info = &cc->prach_info;
+  const int sfn_mod_x = frame % info->x;
+  const int frame_idx = sfn_mod_x == info->y ? 0 : (info->y2 != -1 && sfn_mod_x == info->y2 ? 1 : -1);
+  if (frame_idx < 0)
+    return -1;
+  for (int i = 0; i < cc->num_prach_time_occ; i++) {
+    const nr_prach_time_occasion_t *o = &cc->prach_time_occ[i];
+    if (o->frame_idx == frame_idx && o->slot == slot && o->start_symbol == start_symbol)
+      return (frame % (cc->association_period * info->x)) / info->x * cc->total_prach_occasions_per_config_period + i * fdm
+             + fdm_index;
+  }
+  return -1;
+}
+
 static int16_t ssb_index_from_prach(nr_cell_sched_t *cell,
                                     frame_t frameP,
                                     slot_t slotP,
@@ -85,69 +103,37 @@ static int16_t ssb_index_from_prach(nr_cell_sched_t *cell,
 {
   NR_COMMON_channels_t *cc = &cell->common_channels;
   NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
-  nfapi_nr_config_request_scf_t *cfg = &cell->config;
   NR_RACH_ConfigCommon_t *rach_ConfigCommon = scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup;
-  uint8_t config_index = 0;
-  uint8_t fdm = cfg->prach_config.num_prach_fd_occasions.value;
-  
-  uint8_t total_RApreambles = MAX_NUM_NR_PRACH_PREAMBLES;
-  if (rach_ConfigCommon->totalNumberOfRA_Preambles != NULL)
-    total_RApreambles = *rach_ConfigCommon->totalNumberOfRA_Preambles;
-
-  ssb_ro_preambles_t ssb_ro;
-  uint16_t start_symbol_index = 0;
-  uint8_t temp_start_symbol = 0;
-  uint16_t RA_sfn_index = -1;
-  uint16_t prach_occasion_id = -1;
-  uint8_t num_active_ssb = cc->num_active_ssb;
   NR_MsgA_ConfigCommon_r16_t *msgacc = NULL;
   if (scc->uplinkConfigCommon->initialUplinkBWP->ext1 && scc->uplinkConfigCommon->initialUplinkBWP->ext1->msgA_ConfigCommon_r16)
     msgacc = scc->uplinkConfigCommon->initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup;
+  uint8_t config_index = 0;
+  ssb_ro_preambles_t ssb_ro;
   get_config_index_and_ssb_ro(msgacc, rach_ConfigCommon, &config_index, &ssb_ro);
-  float num_ssb_per_RO = ssb_ro.ssb_per_ro;
-  const int ul_mu = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing;
-  const int mu = nr_get_prach_or_ul_mu(msgacc, rach_ConfigCommon, ul_mu);
-  frequency_range_t freq_range = get_freq_range_from_arfcn(scc->downlinkConfigCommon->frequencyInfoDL->absoluteFrequencyPointA);
-  get_nr_prach_sched_from_info(cc->prach_info, config_index, frameP, slotP, mu, freq_range, &RA_sfn_index, cc->frame_type);
-
-  uint8_t index = 0, slot_index = 0;
-  for (slot_index = 0; slot_index < cc->prach_info.N_RA_slot; slot_index++) {
-    if (cc->prach_info.N_RA_slot <= 1) { // 1 PRACH slot in a subframe
-       if((mu == 1) || (mu == 3))
-         slot_index = 1; // For scs = 30khz and 120khz
-    }
-    for (int i = 0; i < cc->prach_info.N_t_slot; i++) {
-      temp_start_symbol = (cc->prach_info.start_symbol + i * cc->prach_info.N_dur + 14 * slot_index) % 14;
-      if(symbol == temp_start_symbol) {
-        start_symbol_index = i;
-        break;
-      }
-    }
-  }
-  if (cc->prach_info.N_RA_slot <= 1) { // 1 PRACH slot in a subframe
-    if((mu == 1) || (mu == 3))
-      slot_index = 0; // For scs = 30khz and 120khz
-  }
-  int config_period = cc->prach_info.x;
-  //  prach_occasion_id = subframe_index * N_t_slot * N_RA_slot * fdm + N_RA_slot_index * N_t_slot * fdm + freq_index + fdm * start_symbol_index;
-  prach_occasion_id =
-      (((frameP % (cc->association_period * config_period)) / config_period) * cc->total_prach_occasions_per_config_period)
-      + (RA_sfn_index + slot_index) * cc->prach_info.N_t_slot * fdm + start_symbol_index * fdm + freq_index;
-
-  //one SSB have more than one continuous RO
-  if(num_ssb_per_RO <= 1)
-    index = (int) (prach_occasion_id / (int)(1 / num_ssb_per_RO)) % num_active_ssb;
-  //one RO is shared by one or more SSB
-  else if (num_ssb_per_RO > 1) {
-    index = (prach_occasion_id * (int)num_ssb_per_RO) % num_active_ssb;
-    for(int j = 0; j < num_ssb_per_RO; j++) {
-      if(preamble_index <  ((j + 1) * cc->cb_preambles_per_ssb))
-        index = index + j;
-    }
+  const float num_ssb_per_RO = ssb_ro.ssb_per_ro;
+  const int fdm = cell->config.prach_config.num_prach_fd_occasions.value;
+  const int prach_occasion_id = get_prach_occasion_id(cc, fdm, frameP, slotP, symbol, freq_index);
+  if (prach_occasion_id < 0) {
+    LOG_W(NR_MAC, "%d.%d: preamble %d at symbol %d is not in a PRACH occasion\n", frameP, slotP, preamble_index, symbol);
+    return -1;
   }
 
-  LOG_D(NR_MAC, "Frame %d, Slot %d: Prach Occasion id = %d ssb per RO = %f number of active SSB %u index = %d fdm %u symbol index %u freq_index %u total_RApreambles %u\n",
-        frameP, slotP, prach_occasion_id, num_ssb_per_RO, num_active_ssb, index, fdm, start_symbol_index, freq_index, total_RApreambles);
+  int index;
+  if (num_ssb_per_RO <= 1) // one SSB has one or more consecutive ROs
+    index = (prach_occasion_id / (int)(1 / num_ssb_per_RO)) % cc->num_active_ssb;
+  else // an RO is shared by consecutive SSBs, each with its preambles in turn
+    index = (prach_occasion_id * (int)num_ssb_per_RO + preamble_index / cc->cb_preambles_per_ssb) % cc->num_active_ssb;
+
+  LOG_D(NR_MAC,
+        "Frame %d, Slot %d: Prach Occasion id = %d ssb per RO = %f number of active SSB %u index = %d symbol %u freq_index %u\n",
+        frameP,
+        slotP,
+        prach_occasion_id,
+        num_ssb_per_RO,
+        cc->num_active_ssb,
+        index,
+        symbol,
+        freq_index);
 
   return index;
 }
@@ -176,7 +162,16 @@ void find_SSB_and_RO_available(nr_cell_sched_t *cell)
   float num_ssb_per_RO = ssb_ro.ssb_per_ro;
   uint8_t fdm = cfg->prach_config.num_prach_fd_occasions.value;
   uint64_t L_ssb = (((uint64_t) cfg->ssb_table.ssb_mask_list[0].ssb_mask.value) << 32) | cfg->ssb_table.ssb_mask_list[1].ssb_mask.value;
-  cc->total_prach_occasions_per_config_period = prach_info.N_RA_sfn * prach_info.N_t_slot * prach_info.N_RA_slot * fdm;
+  const int ul_mu = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing;
+  free(cc->prach_time_occ);
+  cc->prach_time_occ = calloc_or_fail(nr_prach_max_time_occasions(&prach_info), sizeof(*cc->prach_time_occ));
+  cc->num_prach_time_occ = nr_get_prach_time_occasions(&prach_info,
+                                                       nr_get_prach_or_ul_mu(msgacc, rach_ConfigCommon, ul_mu),
+                                                       &cell->frame_structure,
+                                                       nr_prach_max_time_occasions(&prach_info),
+                                                       cc->prach_time_occ);
+  AssertFatal(cc->num_prach_time_occ > 0, "no valid PRACH occasion for PRACH configuration index %d\n", config_index);
+  cc->total_prach_occasions_per_config_period = cc->num_prach_time_occ * fdm;
 
   for(int i = 0; i < 64; i++) {
     if ((L_ssb >> (63 - i)) & 0x01) { // only if the bit of L_ssb at current ssb index is 1
@@ -392,8 +387,7 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
     uint8_t config_index = 0;
     ssb_ro_preambles_t ssb_ro;
     float num_ssb_per_RO = 0;
-    int slot_index = 0;
-    uint16_t prach_occasion_id = -1;
+    int prach_occasion_id = -1;
     get_config_index_and_ssb_ro(msgacc, rach_ConfigCommon, &config_index, &ssb_ro);
     num_ssb_per_RO = ssb_ro.ssb_per_ro;
 
@@ -410,15 +404,6 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
     if (get_nr_prach_sched_from_info(cc->prach_info, config_index, frameP, slotP, mu, freq_range, &RA_sfn_index, cc->frame_type)) {
       uint16_t format0 = cc->prach_info.format & 0xff; // first column of format from table
       uint16_t format1 = (cc->prach_info.format >> 8) & 0xff; // second column of format from table
-
-      if (cc->prach_info.N_RA_slot > 1) { // more than 1 PRACH slot in a subframe
-        if (slotP % 2 == 1)
-          slot_index = 1;
-        else
-          slot_index = 0;
-      } else if (cc->prach_info.N_RA_slot <= 1) { // 1 PRACH slot in a subframe
-        slot_index = 0;
-      }
 
       UL_tti_req->SFN = frameP;
       UL_tti_req->Slot = slotP;
@@ -437,11 +422,10 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
         int num_td_occ = 0;
         nfapi_nr_prach_pdu_t *prach_pdu = &newpdu->prach_pdu;
         for (int td_index = 0; td_index < N_t_slot; td_index++) {
-          uint32_t config_period = cc->prach_info.x;
-          prach_occasion_id = (((frameP % (cc->association_period * config_period))/config_period) * cc->total_prach_occasions_per_config_period) +
-                              (RA_sfn_index + slot_index) * N_t_slot * fdm + td_index * fdm + fdm_index;
-
-          if (prach_occasion_id >= cc->total_prach_occasions) // to be confirmed: unused occasion?
+          const int td_start = start_symb + td_index * cc->prach_info.N_dur;
+          prach_occasion_id = get_prach_occasion_id(cc, fdm, frameP, slotP, td_start, fdm_index);
+          // not a valid occasion (TS 38.213 §8.1), or one left unused by the association pattern
+          if (prach_occasion_id < 0 || prach_occasion_id >= cc->total_prach_occasions)
             continue;
 
           num_td_occ++;
@@ -557,14 +541,12 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
           prach_pdu->beamforming.prgs_list[0].dig_bf_interface_list[beam.idx].beam_idx = fapi_beam;
 
           LOG_D(NR_MAC,
-                "Frame %d, Slot %d: Prach Occasion id = %u  fdm index = %u start symbol = %u slot index = %u subframe index = %u \n",
+                "Frame %d, Slot %d: Prach Occasion id = %d  fdm index = %u start symbol = %u\n",
                 frameP,
                 slotP,
                 prach_occasion_id,
                 prach_pdu->num_ra,
-                prach_pdu->prach_start_symbol,
-                slot_index,
-                RA_sfn_index);
+                prach_pdu->prach_start_symbol);
         }
         if (num_td_occ == 0) // no TD PRACH occasion -> no PRACH PDU
           UL_tti_req->n_pdus -= 1;
@@ -819,6 +801,11 @@ void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
     }
   }
 
+  // current SSB order in the list of transmitted SSBs
+  const int n_ssb = ssb_index_from_prach(cell, frame, slot, preamble_index, freq_index, symbol);
+  if (n_ssb < 0)
+    return;
+
   if (!UE) {
     /* in CBRA: we don't know this UE yet. There might be CFRA (e.g., HO IN SA)
      * where we know the UE */
@@ -873,8 +860,6 @@ void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
         preamble_index,
         timing_offset);
 
-  // return current SSB order in the list of tranmitted SSBs
-  int n_ssb = ssb_index_from_prach(cell, frame, slot, preamble_index, freq_index, symbol);
   UE->UE_beam_index = get_beam_from_ssbidx(cell, cc->ssb_index[n_ssb]);
   LOG_I(NR_MAC, "UE %04x: Sync beam index %d\n", UE->rnti, UE->UE_beam_index);
 
