@@ -202,6 +202,9 @@ int32_t nrLDPC_coding_shutdown(void)
   return LDPCshutdown();
 }
 
+// waits for the DSP, see nrLDPC_offload.h
+const bool nrLDPC_coding_decoder_synchronous = true;
+
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
 {
   int8_t *batch_llr = NULL;

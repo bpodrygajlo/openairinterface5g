@@ -13,6 +13,7 @@ endif()
 # host-only parts of the CUDA library, tested regardless of ENABLE_LDPC_CUDA
 if (ENABLE_TESTS)
   add_subdirectory(nrLDPC_coding_cuda/tests)
+  add_subdirectory(tests)
 endif()
 add_boolean_option(ENABLE_LDPC_ORS OFF "Build support for OpenRadioSystems Aurora LDPC accelerator" OFF)
 if (ENABLE_LDPC_ORS)

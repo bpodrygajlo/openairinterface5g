@@ -1264,6 +1264,10 @@ llr_scaling(int16_t *llr, int llr_len, uint8_t *llr_scaled, int8_t llr_size, int
   }
 }
 
+// both poll the device, see nrLDPC_offload.h
+const bool nrLDPC_coding_decoder_synchronous = true;
+const bool nrLDPC_coding_encoder_synchronous = true;
+
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_decoding_parameters)
 {
   pthread_mutex_lock(&decode_mutex);

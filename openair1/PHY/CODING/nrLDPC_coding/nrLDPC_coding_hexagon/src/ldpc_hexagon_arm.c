@@ -446,7 +446,7 @@ fail_queue:
 
 // FastRPC's helper threads inherit whatever thread creates them, and OAI reaches
 // LDPCinit() lazily from whichever thread decodes first -- a Tpool worker or
-// L1_rx_thread, both SCHED_RR 97 pinned to a single core. pthreads default to
+// the decoder offload thread, both SCHED_RR. pthreads default to
 // PTHREAD_INHERIT_SCHED and the affinity mask is inherited unconditionally, so
 // libcdsprpc's internal threads would otherwise land at RT 97 on that core and
 // contend with the very thread waiting on them. Under SCHED_RR an equal-priority

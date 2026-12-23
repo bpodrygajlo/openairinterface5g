@@ -7,12 +7,14 @@
  */
 
 #define _GNU_SOURCE 
+#include <dlfcn.h>
 #include <sys/types.h>
 #include <stdlib.h>
 #include <malloc.h>
 #include "assertions.h"
 #include "common/utils/LOG/log.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
+#include "PHY/CODING/nrLDPC_coding/nrLDPC_offload.h"
 #include "PHY/CODING/nrLDPC_extern.h"
 #include "common/config/config_userapi.h"
 #include "common/utils/load_module_shlib.h"
@@ -20,6 +22,20 @@
 /* arguments used when called from phy simulators exec's which do not use the config module */
 /* arg is used to initialize the config module so that the loader works as expected */
 char *arguments_phy_simulators[64]={"ldpctest",NULL};
+
+/// Is the optional symbol in the same library as this function?
+static bool library_has_symbol(void *function, const char *symbol)
+{
+  Dl_info info;
+  if (!dladdr(function, &info))
+    return false;
+  void *lib = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+  if (!lib)
+    return false;
+  const bool ret = dlsym(lib, symbol) != NULL;
+  dlclose(lib);
+  return ret;
+}
 
 int load_nrLDPC_coding_interface(char *version, nrLDPC_coding_interface_t *itf, int max_num_pxsch)
 {
@@ -48,11 +64,16 @@ int load_nrLDPC_coding_interface(char *version, nrLDPC_coding_interface_t *itf, 
 
   AssertFatal(itf->nrLDPC_coding_init(max_num_pxsch) == 0, "error starting LDPC library %s %s\n", libname, version);
 
+  if (library_has_symbol(itf->nrLDPC_coding_decoder, "nrLDPC_coding_decoder_synchronous"))
+    itf->nrLDPC_coding_decoder = nrLDPC_offload_start_decoder(itf->nrLDPC_coding_decoder);
+  if (library_has_symbol(itf->nrLDPC_coding_encoder, "nrLDPC_coding_encoder_synchronous"))
+    itf->nrLDPC_coding_encoder = nrLDPC_offload_start_encoder(itf->nrLDPC_coding_encoder);
   return 0;
 }
 
 int free_nrLDPC_coding_interface(nrLDPC_coding_interface_t *interface)
 {
+  nrLDPC_offload_stop();
   if (interface->nrLDPC_coding_shutdown) {
     return interface->nrLDPC_coding_shutdown();
   } else {

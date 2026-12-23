@@ -79,7 +79,7 @@ typedef struct args_fpga_post_decode_s {
 
 int32_t nrLDPC_coding_init(void);
 int32_t nrLDPC_coding_shutdown(void);
-int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params, int frame_rx, int slot_rx);
+int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params);
 int decoder_xdma(nrLDPC_TB_decoding_parameters_t *TB_params, int frame_rx, int slot_rx, tpool_t *ldpc_threadPool);
 void nr_ulsch_FPGA_decoding_prepare_blocks(void *args);
 void nr_ulsch_FPGA_post_decoding_p(void *args);
@@ -209,11 +209,14 @@ int32_t nrLDPC_coding_shutdown(void)
   return LDPCshutdown();
 }
 
-int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params, int frame_rx, int slot_rx)
+// waits for the device and for tasks of the pool, see nrLDPC_offload.h
+const bool nrLDPC_coding_decoder_synchronous = true;
+
+int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params)
 {
   int nbDecode = 0;
   for (int ULSCH_id = 0; ULSCH_id < slot_params->nb_TBs; ULSCH_id++)
-    nbDecode += decoder_xdma(&slot_params->TBs[ULSCH_id], frame_rx, slot_rx, slot_params->threadPool);
+    nbDecode += decoder_xdma(&slot_params->TBs[ULSCH_id], slot_params->frame, slot_params->slot, slot_params->threadPool);
   if (nbDecode == 0)
     nrLDPC_decoding_done(slot_params);
   return nbDecode;

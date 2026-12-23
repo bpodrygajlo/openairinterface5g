@@ -253,6 +253,10 @@ typedef int32_t(nrLDPC_coding_decoder_t)(nrLDPC_slot_decoding_parameters_t *nrLD
  */
 typedef int32_t(nrLDPC_coding_encoder_t)(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters);
 
+/* A library whose decoder (encoder) waits for a device instead of returning at once defines the symbol
+ * nrLDPC_coding_decoder_synchronous (nrLDPC_coding_encoder_synchronous): it is then called from its own thread, see
+ * nrLDPC_offload.h, and not from the thread pool. */
+
 typedef struct nrLDPC_coding_interface_s {
   nrLDPC_coding_init_t *nrLDPC_coding_init;
   nrLDPC_coding_shutdown_t *nrLDPC_coding_shutdown;
