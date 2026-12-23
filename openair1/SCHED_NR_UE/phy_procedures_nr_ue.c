@@ -702,61 +702,19 @@ uint32_t compute_csi_rm_unav_res(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_conf
   return unav_res;
 }
 
-/*! \brief Process the whole DLSCH slot
- */
-static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
+/// Reports the TB to MAC, releases the TX slot waiting for its HARQ feedback
+static void nr_ue_dlsch_indication(PHY_VARS_NR_UE *ue,
                                    const UE_nr_rxtx_proc_t *proc,
                                    NR_UE_DLSCH_t *dlsch,
                                    int cw_idx,
-                                   int G,
-                                   freq_alloc_bitmap_t *freq_alloc,
                                    fapi_nr_dl_config_dlsch_pdu_rel15_t *config,
-                                   int16_t *llr)
+                                   uint8_t *output)
 {
-  if (dlsch->active == false) {
-    LOG_E(PHY, "DLSCH should be active when calling this function\n");
-    return;
-  }
-
-  int harq_pid = config->harq_process_nbr;
-  int frame_rx = proc->frame_rx;
-  int nr_slot_rx = proc->nr_slot_rx;
-
-  LOG_D(PHY, "AbsSubframe %d.%d Start LDPC Decoder for CW%d [harq_pid %d]\n", frame_rx % 1024, nr_slot_rx, cw_idx, harq_pid);
-
+  const int harq_pid = config->harq_process_nbr;
+  const int frame_rx = proc->frame_rx;
+  const int nr_slot_rx = proc->nr_slot_rx;
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
-  // exit dlsch procedures as there are no active dlsch
   NR_DL_UE_HARQ_t *dl_harq = dlsch->harq;
-  if (dl_harq->status != NR_ACTIVE) {
-    /* Grant arrived (dlsch active, LLRs demodulated) but the HARQ process is no longer ACTIVE. */
-    LOG_E(NR_PHY, "Internal error nr_ue_dlsch_procedure() no active cw slot %d harq %d (now %d.%d status %d activated %d.%d)\n",
-          nr_slot_rx, harq_pid, frame_rx, nr_slot_rx, dl_harq->status, dl_harq->activated_frame, dl_harq->activated_slot);
-    if (config->k1_feedback) {
-      const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
-      dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
-    }
-    return;
-  }
-
-  /* Late finish of a TB that no longer owns the PID: do not decode, ACK, or write HARQ state. */
-  if (dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx) {
-    LOG_W(NR_PHY, "%d.%d DLSCH harq %d late decode skipped, re-armed %d.%d first_rx %d\n",
-          frame_rx, nr_slot_rx, harq_pid, dl_harq->activated_frame, dl_harq->activated_slot, dl_harq->first_rx);
-    if (config->k1_feedback) {
-      const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
-      dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
-    }
-    return;
-  }
-
-  start_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
-  nr_dlsch_unscrambling(llr, G, cw_idx, config->dlDataScramblingId, dlsch->rnti);
-  stop_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
-
-  start_meas_nr_ue_phy(ue, DLSCH_DECODING_STATS);
-  uint8_t output[lenWithCrc(1, dlsch->cw_info.TBS) / 8];
-  nr_dlsch_decoding(ue, proc, dlsch, cw_idx, config, llr, output, freq_alloc->num_rbs, G);
-  stop_meas_nr_ue_phy(ue, DLSCH_DECODING_STATS);
 
   int ind_type = -1;
   switch (dlsch->rnti_type) {
@@ -828,7 +786,97 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
   }
 
   if (ue->phy_sim_dlsch_b)
-    memcpy(ue->phy_sim_dlsch_b, output, sizeof(output));
+    memcpy(ue->phy_sim_dlsch_b, output, lenWithCrc(1, dlsch->cw_info.TBS) / 8);
+}
+
+static void nr_ue_dlsch_decoded(nr_ue_dlsch_decoding_t *dec)
+{
+  stop_single_meas(&dec->ts_decoding);
+  merge_single_meas(&dec->ue->phy_cpu_stats.cpu_time_stats[DLSCH_DECODING_STATS], &dec->ts_decoding);
+  nr_ue_dlsch_indication(dec->ue, dec->proc, dec->dlsch, dec->cw_idx, dec->config, dec->b);
+  job_drop(dec->job);
+}
+
+/// Starts decoding a DLSCH codeword, completed by nr_ue_dlsch_decoded()
+static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
+                                   const UE_nr_rxtx_proc_t *proc,
+                                   NR_UE_DLSCH_t *dlsch,
+                                   int cw_idx,
+                                   int G,
+                                   freq_alloc_bitmap_t *freq_alloc,
+                                   fapi_nr_dl_config_dlsch_pdu_rel15_t *config,
+                                   int16_t *llr,
+                                   pdsch_scratch_t *scratch,
+                                   job_t *job)
+{
+  if (dlsch->active == false) {
+    LOG_E(PHY, "DLSCH should be active when calling this function\n");
+    return;
+  }
+
+  int harq_pid = config->harq_process_nbr;
+  int frame_rx = proc->frame_rx;
+  int nr_slot_rx = proc->nr_slot_rx;
+
+  LOG_D(PHY, "AbsSubframe %d.%d Start LDPC Decoder for CW%d [harq_pid %d]\n", frame_rx % 1024, nr_slot_rx, cw_idx, harq_pid);
+
+  NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  // exit dlsch procedures as there are no active dlsch
+  NR_DL_UE_HARQ_t *dl_harq = dlsch->harq;
+  if (dl_harq->status != NR_ACTIVE) {
+    /* Grant arrived (dlsch active, LLRs demodulated) but the HARQ process is no longer ACTIVE. */
+    LOG_E(NR_PHY,
+          "Internal error nr_ue_dlsch_procedure() no active cw slot %d harq %d (now %d.%d status %d activated %d.%d)\n",
+          nr_slot_rx,
+          harq_pid,
+          frame_rx,
+          nr_slot_rx,
+          dl_harq->status,
+          dl_harq->activated_frame,
+          dl_harq->activated_slot);
+    if (config->k1_feedback) {
+      const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
+      dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+    }
+    return;
+  }
+
+  /* Late finish of a TB that no longer owns the PID: do not decode, ACK, or write HARQ state. */
+  if (dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx) {
+    LOG_W(NR_PHY,
+          "%d.%d DLSCH harq %d late decode skipped, re-armed %d.%d first_rx %d\n",
+          frame_rx,
+          nr_slot_rx,
+          harq_pid,
+          dl_harq->activated_frame,
+          dl_harq->activated_slot,
+          dl_harq->first_rx);
+    if (config->k1_feedback) {
+      const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
+      dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+    }
+    return;
+  }
+
+  start_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+  nr_dlsch_unscrambling(llr, G, cw_idx, config->dlDataScramblingId, dlsch->rnti);
+  stop_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+
+  nr_ue_dlsch_decoding_t *dec = &scratch->dec[cw_idx];
+  dec->ue = ue;
+  dec->proc = proc;
+  dec->dlsch = dlsch;
+  dec->config = config;
+  dec->job = job;
+  dec->done = nr_ue_dlsch_decoded;
+  dec->cw_idx = cw_idx;
+  dec->G = G;
+  dec->nb_rb = freq_alloc->num_rbs;
+  reset_single_meas(&dec->ts_decoding);
+  start_single_meas(&dec->ts_decoding);
+  job_hold(job);
+  if (!nr_dlsch_decoding_start(dec, llr))
+    nr_ue_dlsch_decoded(dec);
 }
 
 static bool check_neighboring_cells_task(PHY_VARS_NR_UE *ue, bool task_pending)
@@ -1249,7 +1297,7 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc)
 
 static void prepare_common_dlsch(NR_UE_DLSCH_t *dlsch, pdsch_scratch_t *scratch, const UE_nr_rxtx_proc_t *proc)
 {
-  // A later grant can already be queued for this worker. Only the worker may reset its buffer.
+  // The scratch belongs to this slot until its last job reference is dropped.
   NR_DL_UE_HARQ_t *harq = &scratch->common_harq;
   downlink_harq_process(harq, 0, 1, dlsch->cw_info.rv, dlsch->rnti_type);
   harq->decodeResult = false;
@@ -1258,7 +1306,7 @@ static void prepare_common_dlsch(NR_UE_DLSCH_t *dlsch, pdsch_scratch_t *scratch,
   dlsch->harq = harq;
 }
 
-void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
+void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, job_t *job)
 {
   int frame_rx = proc->frame_rx;
   int nr_slot_rx = proc->nr_slot_rx;
@@ -1328,7 +1376,7 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     nr_prs_channel_estimation(prs->gnb_id, prs->rsc_id, nr_slot_rx, prs_pdu, ue, proc, rxdataF);
   }
 
-  pdsch_scratch_t *scratch = &ue->pdsch_scratch[nr_slot_rx % ue->pdsch_num_actors];
+  pdsch_scratch_t *scratch = job->resource;
   int16_t **llr = scratch->llr;
   fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config = &phy_data->dlsch_config;
   for (int c = 0; c < phy_data->n_dlsch_codewords; c++) {
@@ -1389,7 +1437,7 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     start_meas_nr_ue_phy(ue, DLSCH_PROCEDURES_STATS);
 
     if (ret_pdsch >= 0) {
-      nr_ue_dlsch_procedures(ue, proc, dlsch, c, G, &freq_alloc, dlsch_config, llr[c]);
+      nr_ue_dlsch_procedures(ue, proc, dlsch, c, G, &freq_alloc, dlsch_config, llr[c], scratch, job);
     } else {
       LOG_E(NR_PHY, "Demodulation impossible, internal error\n");
       if (dlsch_config->k1_feedback) {
