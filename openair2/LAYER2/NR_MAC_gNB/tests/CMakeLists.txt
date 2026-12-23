@@ -7,6 +7,7 @@ add_executable(test_nr_mac_gnb
   test_nr_other_sib_ssb_index.cpp
   test_nr_csi_pmi_gnb.c
   test_nr_csi_pmi_gnb.cpp
+  test_nr_ul_mac_pdu.c
 )
 target_link_libraries(test_nr_mac_gnb PRIVATE L2_NR MAC_NR_COMMON SCHED_NR_LIB CONFIG_LIB UTIL ITTI physim_common time_management_core softmodem_common ${T_LIB} asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs GTest::gtest)
 add_dependencies(tests test_nr_mac_gnb)
