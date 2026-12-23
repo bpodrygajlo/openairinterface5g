@@ -2031,7 +2031,6 @@ int rrc_gNB_process_NGAP_PDUSESSION_RELEASE_COMMAND(ngap_pdusession_release_comm
     rrc_gNB_release_pdusessions_now(rrc, UE, n, ids);
     if (!cuup || req.numPDUSessionsRem == 0) {
       free_e1ap_context_mod_request(&req);
-      init_delayed_action(&UE->delayed_action);
       return 0;
     }
     /* still tell the CU-UP to remove what it may have for these sessions */
@@ -2054,7 +2053,9 @@ int rrc_gNB_process_NGAP_PDUSESSION_RELEASE_COMMAND(ngap_pdusession_release_comm
   sctp_assoc_t assoc_id = get_existing_cuup_for_ue(UE);
   rrc->cucp_cuup.bearer_context_mod(assoc_id, &req);
   free_e1ap_context_mod_request(&req);
-  init_delayed_action(&UE->delayed_action);
+  // delay the next PDU session setup until the RRCReconfiguration releasing the DRBs is done
+  if (any_drb)
+    init_delayed_action(&UE->delayed_action);
   return 0;
 }
 
