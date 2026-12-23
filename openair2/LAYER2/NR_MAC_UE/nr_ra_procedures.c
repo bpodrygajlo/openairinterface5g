@@ -990,8 +990,13 @@ void nr_ra_succeeded(NR_UE_MAC_INST_t *mac, const frame_t frame, const int slot)
 
   ra->RA_active = false;
   ra->pdcch_order.active = false;
-  // Rearm SR fallback for later pending data after this RA procedure completes.
-  mac->sr_fallback_ra_triggered = false;
+  // Rearm the SR fallback for later pending data, but not at once: the gNB answers this RA with an RRCReconfiguration
+  // that restores the SR resources, and another RA would reset the HARQ processes that carry it.
+  if (mac->sr_fallback_ra_triggered) {
+    const int rearm_frames = 10; // 100 ms
+    nr_timer_setup(&mac->sr_fallback_rearm_timer, rearm_frames * mac->frame_structure.numb_slots_frame, 1);
+    nr_timer_start(&mac->sr_fallback_rearm_timer);
+  }
   mac->msg3_C_RNTI = false;
   ra->ra_state = nrRA_SUCCEEDED;
   mac->state = UE_CONNECTED;

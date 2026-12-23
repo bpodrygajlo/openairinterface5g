@@ -227,6 +227,8 @@ void update_mac_ul_timers(NR_UE_MAC_INST_t *mac)
   for (int j = 0; j < NR_MAX_SR_ID; j++)
     nr_timer_tick(&mac->scheduling_info.sr_info[j].prohibitTimer);
   nr_timer_tick(&mac->scheduling_info.sr_DelayTimer);
+  if (nr_timer_tick(&mac->sr_fallback_rearm_timer))
+    mac->sr_fallback_ra_triggered = false;
   bool retxBSR_expired = nr_timer_tick(&mac->scheduling_info.retxBSR_Timer);
   if (retxBSR_expired) {
     LOG_D(NR_MAC, "retxBSR timer expired\n");
@@ -1691,6 +1693,7 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
         sr->counter = 0;
         nr_timer_stop(&sr->prohibitTimer);
         mac->sr_fallback_ra_triggered = true;
+        nr_timer_stop(&mac->sr_fallback_rearm_timer);
         schedule_RA_after_SR_failure(mac);
       }
     }
