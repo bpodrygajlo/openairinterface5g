@@ -185,13 +185,26 @@ static void write_task_output(uint8_t *f,
  * \var f first interleaver output to be filled by the task
  * \var f2 second interleaver output to be filled by the task
  * in case of a shift of E in the code blocks group processed by the task
+ * \var async asynchronous completion, impp.ans unused
  */
+struct nrLDPC_async_encoding_s;
+
 typedef struct ldpc8blocks_args_s {
   nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters;
   encoder_implemparams_t impp;
   uint8_t *f;
   uint8_t *f2;
+  struct nrLDPC_async_encoding_s *async;
 } ldpc8blocks_args_t;
+
+/// Slot encoding completed by its last task. The interleaver outputs follow the task array.
+typedef struct nrLDPC_async_encoding_s {
+  nrLDPC_slot_encoding_parameters_t *slot;
+  int remaining;
+  ldpc8blocks_args_t task[];
+} nrLDPC_async_encoding_t;
+
+static void nrLDPC_write_output(nrLDPC_slot_encoding_parameters_t *slot, uint8_t **f, uint8_t **f2);
 
 static void ldpc8blocks(void *p)
 {
@@ -311,12 +324,32 @@ static void ldpc8blocks(void *p)
                          e,
                          f2);
 
-  completed_task_ans(impp->ans);
+  nrLDPC_async_encoding_t *async = args->async;
+  if (!async) {
+    completed_task_ans(impp->ans);
+    return;
+  }
+  if (__atomic_sub_fetch(&async->remaining, 1, __ATOMIC_ACQ_REL) > 0)
+    return;
+  nrLDPC_slot_encoding_parameters_t *slot = async->slot;
+  int n_tasks = 0;
+  for (int tb = 0; tb < slot->nb_TBs; tb++)
+    n_tasks += (slot->TBs[tb].C + 7) >> 3;
+  uint8_t *f_2d[n_tasks], *f2_2d[n_tasks];
+  for (int j = 0; j < n_tasks; j++) {
+    f_2d[j] = async->task[j].f;
+    f2_2d[j] = async->task[j].f2;
+  }
+  nrLDPC_write_output(slot, f_2d, f2_2d);
+  slot->done(slot->done_arg);
 }
 
-static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters,
+/// Fills the task parameters of a TB, returns the number of tasks
+static int nrLDPC_prepare_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters,
                                       int dlsch_id,
-                                      thread_info_tm_t *t_info,
+                                      ldpc8blocks_args_t *task,
+                                      task_ans_t *ans,
+                                      nrLDPC_async_encoding_t *async,
                                       uint8_t **f,
                                       uint8_t **f2)
 {
@@ -327,86 +360,29 @@ static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_s
     .Kb = nrLDPC_TB_encoding_parameters->Kb,
     .Zc = nrLDPC_TB_encoding_parameters->Z,
     .BG = nrLDPC_TB_encoding_parameters->BG,
-    .output = nrLDPC_TB_encoding_parameters->output, 
+    .output = nrLDPC_TB_encoding_parameters->output,
     .K = nrLDPC_TB_encoding_parameters->K,
     .F = nrLDPC_TB_encoding_parameters->F,
   };
 
-  const size_t n_tasks = (common_segment_params.n_segments + 7) >> 3;
+  const int n_tasks = (common_segment_params.n_segments + 7) >> 3;
 
   for (int j = 0; j < n_tasks; j++) {
-    ldpc8blocks_args_t *perJobImpp = &((ldpc8blocks_args_t *)t_info->buf)[t_info->len];
-    DevAssert(t_info->len < t_info->cap);
-    t_info->len += 1;
-
-    perJobImpp->impp = common_segment_params;
-    perJobImpp->impp.first_seg = j * 8;
-    perJobImpp->impp.ans = t_info->ans;
-    perJobImpp->nrLDPC_TB_encoding_parameters = nrLDPC_TB_encoding_parameters;
-    perJobImpp->f = f[j];
-    perJobImpp->f2 = f2[j];
-
-    task_t t = {.func = ldpc8blocks, .args = perJobImpp};
-    pushTpool(nrLDPC_slot_encoding_parameters->threadPool, t);
+    task[j].impp = common_segment_params;
+    task[j].impp.first_seg = j * 8;
+    task[j].impp.ans = ans;
+    task[j].nrLDPC_TB_encoding_parameters = nrLDPC_TB_encoding_parameters;
+    task[j].f = f[j];
+    task[j].f2 = f2[j];
+    task[j].async = async;
   }
   return n_tasks;
 }
 
-int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters)
+/// Concatenates the interleaver outputs of the tasks into the TB outputs
+static void nrLDPC_write_output(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters, uint8_t **f, uint8_t **f2)
 {
   int nbTasks = 0;
-
-  uint32_t Emax = 0;
-  for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
-    // Compute number of tasks to encode TB
-    nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters = &nrLDPC_slot_encoding_parameters->TBs[dlsch_id];
-    size_t n_seg = (nrLDPC_TB_encoding_parameters->C / 8 + ((nrLDPC_TB_encoding_parameters->C & 7) == 0 ? 0 : 1));
-    nbTasks += n_seg;
-
-    // Search for maximum E for sizing encoder output f and f2
-    for (int seg_id = 0; seg_id < nrLDPC_TB_encoding_parameters->C; seg_id++) {
-      uint32_t E = nrLDPC_TB_encoding_parameters->segments[seg_id].E;
-      Emax = E > Emax ? E : Emax;
-    }
-  }
-
-  // Create f and f2 to old encoding tasks outputs
-  uint32_t Emax_ceil_mod = ceil_mod(Emax, 64);
-  uint8_t f[nbTasks][Emax_ceil_mod] __attribute__((aligned(64)));
-  uint8_t f2[nbTasks][Emax_ceil_mod] __attribute__((aligned(64)));
-
-  ldpc8blocks_args_t arr[nbTasks];
-  task_ans_t ans;
-  init_task_ans(&ans, nbTasks);
-  thread_info_tm_t t_info = {.buf = (uint8_t *)arr, .len = 0, .cap = nbTasks, .ans = &ans};
-
-  int nbEncode = 0;
-  nbTasks = 0;
-  for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
-    // For easier indexing we store the pointers to sub arrays of f and f2 in pointer arrays
-    // Then a function to which we pass the pointer arrays can directly use f_2d[j] ans f2_2d[j]
-    nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters = &nrLDPC_slot_encoding_parameters->TBs[dlsch_id];
-    size_t n_seg = (nrLDPC_TB_encoding_parameters->C / 8 + ((nrLDPC_TB_encoding_parameters->C & 7) == 0 ? 0 : 1));
-    uint8_t *f_2d[n_seg];
-    uint8_t *f2_2d[n_seg];
-    for (int j = 0; j < n_seg; j++) {
-      f_2d[j] = &f[nbTasks + j][0];
-      f2_2d[j] = &f2[nbTasks + j][0];
-    }
-
-    // Launch tasks encoding TB
-    nbEncode += nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters, dlsch_id, &t_info, f_2d, f2_2d);
-
-    nbTasks += n_seg;
-  }
-  if (nbEncode < nbTasks) {
-    completed_many_task_ans(&ans, nbTasks - nbEncode);
-  }
-  // Execute thread pool tasks
-  join_task_ans(&ans);
-
-  // Write output
-  nbTasks = 0;
   for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
     nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters = &nrLDPC_slot_encoding_parameters->TBs[dlsch_id];
     uint32_t C = nrLDPC_TB_encoding_parameters->C;
@@ -417,35 +393,103 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
       unsigned int macro_segment_end = (C > macro_segment + 8) ? macro_segment + 8 : C;
       const uint32_t E = nrLDPC_TB_encoding_parameters->segments[macro_segment].E;
       uint32_t E2 = E, E2_first_segment = macro_segment_end - macro_segment;
-      uint32_t Emax = E;
       for (int s = macro_segment; s < macro_segment_end; s++) {
         if (nrLDPC_TB_encoding_parameters->segments[s].E != E) {
-           E2 = nrLDPC_TB_encoding_parameters->segments[s].E;
-           E2_first_segment = s-macro_segment;
-           if(E2 > Emax)
-             Emax = E2;
-           break;
+          E2 = nrLDPC_TB_encoding_parameters->segments[s].E;
+          E2_first_segment = s - macro_segment;
+          break;
         }
       }
 
- 
-      uint32_t Eoffset=0;
-      for (int s=0; s<macro_segment; s++)
-        Eoffset += (nrLDPC_TB_encoding_parameters->segments[s].E); 
+      uint32_t Eoffset = 0;
+      for (int s = 0; s < macro_segment; s++)
+        Eoffset += (nrLDPC_TB_encoding_parameters->segments[s].E);
 
-      write_task_output(&f[nbTasks + j][0],
+      write_task_output(f[nbTasks + j],
                         E,
-                        &f2[nbTasks + j][0],
+                        f2[nbTasks + j],
                         E2,
                         E2_first_segment,
                         macro_segment_end - macro_segment,
                         nrLDPC_TB_encoding_parameters->output,
                         Eoffset);
-
-
     }
     nbTasks += n_seg;
   }
+}
 
+int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters)
+{
+  int nbTasks = 0;
+
+  uint32_t Emax = 0;
+  for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
+    // Compute number of tasks to encode TB
+    nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters = &nrLDPC_slot_encoding_parameters->TBs[dlsch_id];
+    nbTasks += (nrLDPC_TB_encoding_parameters->C + 7) >> 3;
+
+    // Search for maximum E for sizing encoder output f and f2
+    for (int seg_id = 0; seg_id < nrLDPC_TB_encoding_parameters->C; seg_id++) {
+      uint32_t E = nrLDPC_TB_encoding_parameters->segments[seg_id].E;
+      Emax = E > Emax ? E : Emax;
+    }
+  }
+  // Sizing f and f2, the interleaver outputs of the tasks
+  const uint32_t Emax_ceil_mod = ceil_mod(Emax, 64);
+  tpool_t *tpool = nrLDPC_slot_encoding_parameters->threadPool;
+
+  if (nrLDPC_slot_encoding_parameters->done) {
+    if (nbTasks == 0) {
+      nrLDPC_slot_encoding_parameters->done(nrLDPC_slot_encoding_parameters->done_arg);
+      return 0;
+    }
+    // tasks, then f and f2 of each task, 64-byte aligned
+    const size_t tasks_size = ceil_mod(sizeof(nrLDPC_async_encoding_t) + nbTasks * sizeof(ldpc8blocks_args_t), 64);
+    nrLDPC_async_encoding_t *async =
+        scratch_buf_get(nrLDPC_slot_encoding_parameters->scratch, tasks_size + 2 * (size_t)nbTasks * Emax_ceil_mod);
+    async->slot = nrLDPC_slot_encoding_parameters;
+    async->remaining = nbTasks;
+    uint8_t *buf = (uint8_t *)async + tasks_size;
+    uint8_t *f[nbTasks], *f2[nbTasks];
+    for (int j = 0; j < nbTasks; j++) {
+      f[j] = buf + (2 * j) * Emax_ceil_mod;
+      f2[j] = buf + (2 * j + 1) * Emax_ceil_mod;
+    }
+    ldpc8blocks_args_t *task = async->task;
+    for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
+      const int j = task - async->task;
+      task += nrLDPC_prepare_TB_encoding(nrLDPC_slot_encoding_parameters, dlsch_id, task, NULL, async, f + j, f2 + j);
+    }
+    task_t tasks[nbTasks];
+    for (int j = 0; j < nbTasks; j++)
+      tasks[j] = (task_t){.func = ldpc8blocks, .args = async->task + j};
+    // the calling thread runs one of them. The last to end completes the slot: async is not read afterwards.
+    pushTpool_many(tpool, tasks, nbTasks - 1);
+    ldpc8blocks(tasks[nbTasks - 1].args);
+    return 0;
+  }
+
+  uint8_t f_buf[nbTasks][Emax_ceil_mod] __attribute__((aligned(64)));
+  uint8_t f2_buf[nbTasks][Emax_ceil_mod] __attribute__((aligned(64)));
+  uint8_t *f[nbTasks], *f2[nbTasks];
+  for (int j = 0; j < nbTasks; j++) {
+    f[j] = f_buf[j];
+    f2[j] = f2_buf[j];
+  }
+
+  ldpc8blocks_args_t arr[nbTasks];
+  task_ans_t ans;
+  init_task_ans(&ans, nbTasks);
+  ldpc8blocks_args_t *task = arr;
+  for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
+    const int j = task - arr;
+    task += nrLDPC_prepare_TB_encoding(nrLDPC_slot_encoding_parameters, dlsch_id, task, &ans, NULL, f + j, f2 + j);
+  }
+  for (int j = 0; j < nbTasks; j++)
+    pushTpool(tpool, (task_t){.func = ldpc8blocks, .args = arr + j});
+  // Execute thread pool tasks
+  join_task_ans(&ans);
+
+  nrLDPC_write_output(nrLDPC_slot_encoding_parameters, f, f2);
   return 0;
 }

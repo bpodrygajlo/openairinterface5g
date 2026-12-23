@@ -82,33 +82,61 @@ static bool cuda_encoder_supports(const nrLDPC_TB_encoding_parameters_t *tbp)
   }
 }
 
+/// TBs not handled by CUDA, encoded by the CPU library
+typedef struct {
+  nrLDPC_slot_encoding_parameters_t *slot_params;
+  nrLDPC_slot_encoding_parameters_t cpu;
+  nrLDPC_TB_encoding_parameters_t tbCPU[32];
+  int offset[32];
+} cuda_cpu_encoding_t;
+
+static void cuda_cpu_encoded(void *arg)
+{
+  cuda_cpu_encoding_t *e = arg;
+  for (int i = 0; i < e->cpu.nb_TBs; ++i)
+    e->slot_params->TBs[e->offset[i]] = e->cpu.TBs[i];
+  nrLDPC_slot_encoding_parameters_t *slot_params = e->slot_params;
+  free(e);
+  nrLDPC_encoding_done(slot_params);
+}
+
 int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *slot_params)
 {
   // this should be the same as previous nrLDPC_coding_encoder() in nrLDPC_coding_segment_encoder.c
-  nrLDPC_TB_encoding_parameters_t tbCPU[32] = {0};
-  nrLDPC_slot_encoding_parameters_t cpu = {
+  cuda_cpu_encoding_t *e = calloc(1, sizeof(*e));
+  AssertFatal(e != NULL, "out of memory\n");
+  e->slot_params = slot_params;
+  e->cpu = (nrLDPC_slot_encoding_parameters_t){
       .frame = slot_params->frame,
       .slot = slot_params->slot,
       .threadPool = slot_params->threadPool,
       // timing?
-      .TBs = tbCPU,
+      .TBs = e->tbCPU,
   };
-  int offset[32];
   for (int dlsch_id = 0; dlsch_id < slot_params->nb_TBs; dlsch_id++) {
     nrLDPC_TB_encoding_parameters_t *tbp = &slot_params->TBs[dlsch_id];
     if (cuda_encoder_supports(tbp) && tbp->C > 8) {
       nrLDPC_coding_encoder32(slot_params, tbp);
     } else {
       // this is not handled by CUDA, handle with CPU
-      offset[cpu.nb_TBs] = dlsch_id;
-      cpu.TBs[cpu.nb_TBs++] = *tbp;
+      e->offset[e->cpu.nb_TBs] = dlsch_id;
+      e->cpu.TBs[e->cpu.nb_TBs++] = *tbp;
     }
   }
-  if (cpu.nb_TBs > 0) {
-    ldpc_cpu.nrLDPC_coding_encoder(&cpu);
-    for (int i = 0; i < cpu.nb_TBs; ++i)
-      slot_params->TBs[offset[i]] = cpu.TBs[i];
+  if (e->cpu.nb_TBs == 0) {
+    free(e);
+    nrLDPC_encoding_done(slot_params);
+    return 0;
   }
+  if (slot_params->done) {
+    // the CPU library completes the slot
+    e->cpu.done = cuda_cpu_encoded;
+    e->cpu.done_arg = e;
+    e->cpu.scratch = slot_params->scratch;
+    return ldpc_cpu.nrLDPC_coding_encoder(&e->cpu);
+  }
+  ldpc_cpu.nrLDPC_coding_encoder(&e->cpu);
+  cuda_cpu_encoded(e);
   return 0;
 }
 

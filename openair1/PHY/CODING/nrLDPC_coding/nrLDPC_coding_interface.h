@@ -10,6 +10,7 @@
 #include "openair1/PHY/CODING/coding_defs.h"
 #include "openair1/PHY/CODING/nrLDPC_decoder/nrLDPCdecoder_defs.h"
 #include "common/utils/threadPool/thread-pool.h"
+#include "common/utils/scratch_buf.h"
 #include "common/utils/threadPool/task_ans.h"
 
 #ifndef __NRLDPC_CODING_INTERFACE__H__
@@ -191,6 +192,11 @@ typedef struct nrLDPC_TB_encoding_parameters_s{
  * in order to launch jobs internally
  * DEQUEUING THE JOBS IS DONE WITHIN THE IMPLEMENTATION
  * \var TBs array of TBs decoding parameters
+ * \var done optional: called once when the encoding has finished, from any thread, possibly
+ * before the encoder returns, only if it returns 0. The parameters must stay valid until then.
+ * NULL: the encoding has finished when the encoder returns.
+ * \var done_arg argument of done
+ * \var scratch needed with done: in use until done is called
  */
 typedef struct nrLDPC_slot_encoding_parameters_s{
   int frame;
@@ -198,6 +204,9 @@ typedef struct nrLDPC_slot_encoding_parameters_s{
   int nb_TBs;
   tpool_t *threadPool;
   nrLDPC_TB_encoding_parameters_t *TBs;
+  void (*done)(void *done_arg);
+  void *done_arg;
+  scratch_buf_t *scratch;
 } nrLDPC_slot_encoding_parameters_t;
 
 /// For decoders that finish before returning 0
@@ -220,6 +229,13 @@ static inline void nrLDPC_task_complete_slot(nrLDPC_slot_decoding_parameters_t *
     p->done(p->done_arg);
   else
     completed_task_ans(p->ans);
+}
+
+/// For encoders that finish before returning 0
+static inline void nrLDPC_encoding_done(const nrLDPC_slot_encoding_parameters_t *p)
+{
+  if (p->done)
+    p->done(p->done_arg);
 }
 
 typedef int32_t(nrLDPC_coding_init_t)(int);
