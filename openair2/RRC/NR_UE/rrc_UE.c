@@ -1206,6 +1206,7 @@ static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc,
 static bool nr_rrc_ue_process_cell_group(NR_UE_RRC_INST_t *rrc,
                                          const OCTET_STRING_t *encoded,
                                          int gNB_index,
+                                         bool full_config,
                                          bool dedicatedsib1,
                                          bool *reconf_with_sync_scc)
 {
@@ -1235,7 +1236,7 @@ static bool nr_rrc_ue_process_cell_group(NR_UE_RRC_INST_t *rrc,
   mac_msg->hfn = rrc->current_hfn;
   mac_msg->frame = rrc->current_frame;
   // with fullConfig, MAC releases its dedicated configuration before applying this one (TS 38.331 5.3.5.11)
-  mac_msg->full_config = fullConfig != NULL;
+  mac_msg->full_config = full_config;
   nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
   return true;
 }
@@ -1282,8 +1283,8 @@ static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCRe
   bool reconf_with_sync_scc = false;
   const bool dedicatedsib1 = rec_1530->dedicatedSIB1_Delivery != NULL;
   if (rec_1530->masterCellGroup) {
-    AssertFatal(!rec_1530->fullConfig, "fullConfig not supported yet\n");
-    if (!nr_rrc_ue_process_cell_group(rrc, rec_1530->masterCellGroup, gNB_index, dedicatedsib1, &reconf_with_sync_scc))
+    const bool full_config = rec_1530->fullConfig != NULL;
+    if (!nr_rrc_ue_process_cell_group(rrc, rec_1530->masterCellGroup, gNB_index, full_config, dedicatedsib1, &reconf_with_sync_scc))
       return false;
   }
   if (rec_1530->masterKeyUpdate) {
@@ -1879,7 +1880,7 @@ static bool nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
           return false;
         }
         const bool dedicatedsib1 = ie->nonCriticalExtension && ie->nonCriticalExtension->dedicatedSIB1_Delivery;
-        if (!nr_rrc_ue_process_cell_group(rrc, ie->secondaryCellGroup, gNB_index, dedicatedsib1, NULL))
+        if (!nr_rrc_ue_process_cell_group(rrc, ie->secondaryCellGroup, gNB_index, false, dedicatedsib1, NULL))
           return false;
       }
       if (ie->measConfig) {
@@ -2520,7 +2521,7 @@ static void nr_rrc_process_rrcsetup(NR_UE_RRC_INST_t *rrc, const NR_RRCSetup_t *
     nr_rrc_rrcsetup_fallback(rrc);
 
   // perform the cell group configuration procedure in accordance with the received masterCellGroup
-  if (!nr_rrc_ue_process_cell_group(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, 0, false, NULL))
+  if (!nr_rrc_ue_process_cell_group(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, 0, false, false, NULL))
     return;
   // perform the radio bearer configuration procedure in accordance with the received radioBearerConfig
   nr_rrc_ue_process_RadioBearerConfig(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->radioBearerConfig);
