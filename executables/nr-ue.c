@@ -1053,8 +1053,8 @@ static void readFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int d
     for (int slot_rx = 0; slot_rx < fp->slots_per_subframe; slot_rx++) {
       int readBlockSize = min(get_samples_per_slot(slot_rx, fp), sz);
       int tmp = nrue_ru_read(UE, timestamp, (void **)rxp, readBlockSize, fp->nb_antennas_rx);
-      UEscopeCopy(UE, ueTimeDomainSamplesBeforeSync, rxp[0], sizeof(c16_t), 1, readBlockSize, 0);
       AssertFatal(readBlockSize == tmp, "read rf board failed %d", tmp);
+      UEscopeCopy(UE, ueTimeDomainSamplesBeforeSync, rxp[0], sizeof(c16_t), 1, readBlockSize, 0);
       if (result)
         for (int i = 0; i < fp->nb_antennas_rx; i++)
           rxp[i] += readBlockSize;
