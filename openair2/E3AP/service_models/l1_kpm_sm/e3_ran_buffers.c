@@ -335,7 +335,7 @@ void e3_ran_buffers_push_rxdataF(const PHY_VARS_gNB *gNB, int frame_rx, int slot
    * nr_init_ru.c and aliased into gNB->common_vars by init_eNB_afterRU(). Both
    * producers bucket into it identically -- the RU FFT with
    * slot % RU_RX_SLOT_DEPTH, the split-7.2 fronthaul with an open-coded
-   * 3 & slot -- and rx_func() derives the same offset for its own consumers.
+   * 3 & slot -- and the L1 derives the same offset for its own consumers.
    * Without it we would always read bucket 0. */
   const uint32_t slot_offset = (uint32_t)(slot_rx % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * fft_size;
 

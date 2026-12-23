@@ -1651,7 +1651,7 @@ sudo /usr/local/bin/dpdk-devbind.py --bind $DRIVER $C_PLANE_PCI_BUS_ADD
 
 ### Configure OAI gNB
 
-**Beware in the following section to let in the range of isolated cores the parameters that should be (i.e. `L1s.L1_rx_thread_core`, `L1s.L1_tx_thread_core`, `fhi_72.system_core`, `fhi_72.io_core` and `fhi_72.worker_cores`)**
+**Beware in the following section to let in the range of isolated cores the parameters that should be (i.e. `fhi_72.system_core`, `fhi_72.io_core` and `fhi_72.worker_cores`)**
 
 Sample configuration files for OAI gNB, specific to the manufacturer of the radio unit, are available at:
 1. LITEON RU:
@@ -1691,8 +1691,6 @@ Edit the sample OAI gNB configuration file and check following parameters:
   * Adjust the frequency, bandwidth and SSB position
 
 * `L1s` section
-  * Set an isolated core for L1 thread `L1_rx_thread_core`, in our environment we are using CPU 8
-  * Set an isolated core for L1 thread `L1_tx_thread_core`, in our environment we are using CPU 10
   * `phase_compensation` should be set to 0 to disable when it is performed in the RU and set to 1 when it should be performed on the DU side
   * `tx_amp_backoff_dB` controls the output level of OAI with respect to a full-scale output. The exact value for `tx_amp_backoff_dB` should be obtained from the O-RU documentation. This documentation typically includes detailed sections on Downlink (DL) signal scaling and gain setup. **Warning:** Exceeding the recommended power limits may permanently damage the RU.
 

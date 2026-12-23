@@ -79,27 +79,25 @@ In order to get an optimal real-time behavior, a few tunings can be performed on
 ### Softmodem tuning
 The way the NR softmodem uses the computing ressource can be configured.
 It can have a significant effect on the performance and real-time behavior:
-- The L1 TX and L1 RX threads are the two main threads
-  executing the L1 RX and L1 TX pipelines.  
-  These threads are ideally assigned to two dedicated cores.
-  To be dedicated, the cores should be isolated in the
-  kernel parameters and not be assigned elsewhere.  
-  They can be assigned to specified cores with options
-  `--L1s.[0].L1_tx_thread_core` and `--L1s.[0].L1_rx_thread_core`
-  followed by a core id.
-- The thread pool is a group of processor cores over which
-  some baseband processing worker cores execute.  
+- The L1 runs in the thread pool, a group of worker threads.  
   It is configured by providing a list of core ids
   after option `--thread-pool`.  
+  These cores are ideally dedicated: they should be isolated in the
+  kernel parameters and not be assigned elsewhere.  
   `-1` can also be passed instead of a core id
   in order to use a floating core.  
   By default, the thread pool is 8 floating cores.
-- PDSCH generation (i.e., layer mapping and precoding) is by default executed
-  in the L1 TX thread but can be multithreaded using the thread pool.  
-  This is enabled by option `--L1s.[0].L1_num_tx_sym_per_thread` followed
-  by the number of symbols that should be processed in each thread.  
-  This option can also be set in the gNB configuration file in field
-  `L1_num_tx_sym_per_thread` in the `L1s` section.
+- `--L1s.[0].L1_re_per_task` is the number of resource elements (times layers)
+  processed per task. Smaller tasks shorten the processing of a slot
+  if workers are free, at the cost of more scheduling. The default is 4096 with AVX512, else 2048.  
+  `--L1s.[0].L1_num_tx_sym_per_thread` and `--L1s.[0].L1_num_rx_sym_per_thread`
+  set a number of symbols per task instead, for PDSCH and PUSCH.
+- `--L1s.[0].L1_num_parallel_rx_slots` is the number of UL slots
+  whose PUSCH are received in parallel, 2 by default.
+- For the UE, `--re-per-task` and `--num-dl-actors` (DL slots in parallel)
+  have the same roles. Its thread pool is 12 floating cores by default.
+
+These options of the gNB can also be set in the configuration file, in the `L1s` section.
 
 ### Workarounds
 If the real-time performance remains bad after tuning the system and softmodem,
@@ -137,9 +135,7 @@ Here is a **non-exhaustive** list of known behaviors related to hardware archite
   which can induce even further latency for
   inter core complex communication.  
   The softmodem is sensitive to this latency and its performance
-  can be harmed if it uses cores across the border of dies or core complexes,  
-  especially when multithreading of PDSCH generation is enabled
-  (argument of `--L1s.[0].L1_num_tx_sym_per_thread` is superior to 0).  
+  can be harmed if it uses cores across the border of dies or core complexes.  
   **Solution**: We recommend to use only one core complex
   or one die for allocating cores to nr-softmodem process.
 - NUMA architecture: Make sure you don't assign cores to nr-softmodem from
@@ -148,7 +144,6 @@ Here is a **non-exhaustive** list of known behaviors related to hardware archite
   which is used by the Fronthaul NIC.
 
 **Example**: How to assign cores to `nr-softmodem` process for gNB/DU connected to an o-ran 7.2 O-RU on EPYC 9575F (64 Zen5)
-assuming that we have configured `L1s.[0].L1_num_tx_sym_per_thread = 1`
 
 There are 8 cores per core complex and one core complex per die. You can visulize this topology using 
 
@@ -162,12 +157,10 @@ on a single core complex (cpus 0-7 in this example) by folowing the instructions
 [OAI 7.2 Fronthaul Interface Tutorial](./ORAN_FHI7.2_Tutorial.md)
 with the following core assignment:
 
-- `L1s.[0].L1_tx_thread_core = 0`
-- `L1s.[0].L1_rx_thread_core = 1`
 - `fhi_72.system_core = 3`
 - `fhi_72.io_core = 4`
 - `fhi_72.worker_cores.[0] = 5` (minimum 1 core)
-- `thread-pool: 2,3,6,7`
+- `thread-pool: 0,1,2,6,7`
 
 ## Capabilities
 
