@@ -46,7 +46,7 @@
 #define CONFIG_HLP_RE_CFG_FILE    "filename for reconfig.raw in phy-test mode\n"
 #define CONFIG_HLP_RB_CFG_FILE    "filename for rbconfig.raw in phy-test mode\n"
 #define CONFIG_HLP_UERXG         "set UE RX gain\n"
-#define CONFIG_HLP_UETXG         "set UE TX gain\n"
+#define CONFIG_HLP_NRUE_TXATT    "UE TX attenuation in dB below the device maximum TX gain (0 = maximum TX gain)\n"
 #define CONFIG_HLP_UENANTR       "set UE number of rx antennas\n"
 #define CONFIG_HLP_UENANTT       "set UE number of tx antennas\n"
 #define CONFIG_HLP_UESCAN "set UE to scan all possible GSCN in current bandwidth\n"
