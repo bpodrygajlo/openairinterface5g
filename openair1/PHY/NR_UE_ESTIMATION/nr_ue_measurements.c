@@ -584,13 +584,21 @@ static void search_new_neighboring_cell(UE_nr_rxtx_proc_t *proc, PHY_VARS_NR_UE 
   }
 }
 
+uint32_t nr_ue_get_ssb_arfcn(const NR_DL_FRAME_PARMS *frame_parms)
+{
+  uint32_t band_size_hz = frame_parms->N_RB_DL * 12 * frame_parms->subcarrier_spacing;
+  int ssb_center_sc = frame_parms->ssb_start_subcarrier + 120; // ssb is 20 PRBs -> 240 sub-carriers
+  uint64_t ssb_freq = frame_parms->dl_CarrierFreq - (band_size_hz / 2) + frame_parms->subcarrier_spacing * ssb_center_sc;
+  return to_nrarfcn(ssb_freq);
+}
+
 bool is_neighboring_cell_due(const PHY_VARS_NR_UE *ue, int cell_idx, const UE_nr_rxtx_proc_t *proc)
 {
   const fapi_nr_neighboring_cell_t *neighbor_cell = &ue->nrUE_config.meas_config.nr_neighboring_cell[cell_idx];
   if (neighbor_cell->active == 0 || neighbor_cell->Nid_cell > 1007 || neighbor_cell->Nid_cell == ue->frame_parms.Nid_cell)
     return false;
 
-  const uint32_t serving_ssb_freq = get_ssb_arfcn(&ue->frame_parms);
+  const uint32_t serving_ssb_freq = nr_ue_get_ssb_arfcn(&ue->frame_parms);
   if (neighbor_cell->ssb_freq != 0 && neighbor_cell->ssb_freq != serving_ssb_freq)
     return false;
 
