@@ -380,8 +380,8 @@ int get_NREsci2(const int sci2_alpha,
                 const int subchannel_size,
                 const int target_coderate);
 
-#define CEILIDIV(a,b) ((a+b-1)/b)
-#define ROUNDIDIV(a,b) (((a<<1)+b)/(b<<1))
+#define CEILIDIV(a,b) (((a)+(b)-1)/(b))
+#define ROUNDIDIV(a,b) ((((a)<<1)+(b))/((b)<<1))
 #define BOUNDED_EVAL(a, b, c) (min(c, max(a, b)))
 
 /* Macro used to perform a circular increment. This implementation is computationally more efficient than using the remainder of the
