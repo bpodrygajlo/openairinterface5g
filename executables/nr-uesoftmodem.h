@@ -154,4 +154,29 @@ extern void init_NR_UE(int, char *, char *, char *, int, int);
 extern void init_NR_UE_threads(PHY_VARS_NR_UE *ue);
 void *UE_thread(void *arg);
 void init_nr_ue_vars(PHY_VARS_NR_UE *ue, uint8_t UE_id);
+/* RX slot preprocessing, in this order: MAC indication, PDCCH once its symbols are received, then the rest of the slot */
+void UE_dl_slot_indication(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+void UE_pdcch_preprocessing(PHY_VARS_NR_UE *UE, const UE_nr_rxtx_proc_t *proc, int *tx_wait_for_dlsch, nr_phy_data_t *phy_data);
+/* TX of a slot: the PUSCH data job starts once the previous slot is scheduled (wait_for_prev_slot), the control job once the
+   PUSCH data job and the DL decoding of the wait_for_dlsch PDSCHs acknowledged in the slot are done. next_slot_and_frame:
+   the next TX slot scheduled, that the MAC scheduling of this one lets start */
+void nr_ue_schedule_tx_slot(PHY_VARS_NR_UE *UE,
+                            const UE_nr_rxtx_proc_t *proc,
+                            int writeBlockSize,
+                            uint64_t absolute_deadline_us,
+                            Actor_t *ul_actors,
+                            uint64_t slot_and_frame,
+                            uint64_t next_slot_and_frame,
+                            int wait_for_dlsch,
+                            bool wait_for_prev_slot,
+                            void (*pusch_job)(void *),
+                            void (*control_job)(void *));
+void nr_ue_reset_tx_barriers(PHY_VARS_NR_UE *UE);
+void processSlotTX_pusch(void *arg);
+int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
+                        const UE_nr_rxtx_proc_t *proc,
+                        int *tx_wait_for_dlsch,
+                        nr_phy_data_t *phy_data,
+                        bool *stats_printed,
+                        bool *sl_stats_printed);
 #endif

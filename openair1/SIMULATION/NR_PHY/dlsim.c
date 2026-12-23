@@ -35,6 +35,7 @@
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
+#include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/MODULATION/phy_ofdm_mod.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_RU.h"
@@ -1355,7 +1356,8 @@ int main(int argc, char **argv)
         ue_dci_configuration(UE_mac, &dl_config, frame, slot);
         nr_ue_scheduled_response(&scheduled_response);
 
-        pbch_processing(UE, &UE_proc, &phy_data);
+        pbch_processing(UE, &UE_proc);
+        nr_ue_dlsch_init(phy_data.dlsch, NR_MAX_NB_LAYERS > 4 ? 2 : 1, UE->max_ldpc_iterations);
         pdcch_processing(UE, &UE_proc, &phy_data, 0);
         if (!dlsch0->active) {
           // No DLSCH grant reached L1 in this slot: DCI not decoded (or dropped by MAC). Count it as a NACK.

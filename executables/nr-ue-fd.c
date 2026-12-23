@@ -49,11 +49,6 @@
 /* Non-static functions from nr-ue.c. */
 extern void UE_dl_processing(void *arg);
 extern void nr_ue_dequeue_rrc_to_mac_msgs(PHY_VARS_NR_UE *UE);
-extern int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
-                               const UE_nr_rxtx_proc_t *proc,
-                               int *tx_wait_for_dlsch,
-                               nr_phy_data_t *phy_data,
-                               bool *stats_printed);
 extern void *nrL1_UE_stats_thread(void *param);
 extern nr_slot_type_t nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot);
 extern int determine_N_TA_offset(PHY_VARS_NR_UE *ue);
@@ -198,6 +193,15 @@ static void fd_process_slot_tx(void *arg)
   ue_low_phy_progress_add(&f->tx_jobs, 1);
 }
 
+// PUSCH data job of a TX slot: counted with the TX jobs, as it starts the control job of its slot.
+static void fd_process_slot_tx_pusch(void *arg)
+{
+  nr_rxtx_thread_data_t *d = arg;
+  fd_ue_t *f = d->UE->fd_ifdevice->priv;
+  processSlotTX_pusch(arg);
+  ue_low_phy_progress_add(&f->tx_jobs, 1);
+}
+
 static void fd_flush(fd_ue_t *f)
 {
   for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++)
@@ -222,8 +226,7 @@ static void fd_restart_tx(fd_ue_t *f, int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRA
     if (ue_low_phy_progress_get(&f->tx_jobs) == before)
       break;
   }
-  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)
-    dynamic_barrier_reset(&UE->process_slot_tx_barriers[i]);
+  nr_ue_reset_tx_barriers(UE);
   memset(tx_wait_for_dlsch, 0, NR_MAX_SLOTS_PER_FRAME * sizeof(int));
   *stream_status = STREAM_STATUS_UNSYNC;
   ue_low_phy_progress_raise(&f->tx_completed, f->last_tx_slot);
@@ -287,8 +290,10 @@ static void *UE_fd_thread(void *arg)
   const int rx2tx = get_nrUE_params()->ue_capability_rx2tx;
 
   InitSinLUT();
-  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)
+  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
+    dynamic_barrier_init(&UE->process_slot_tx_data_barriers[i]);
     dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
+  }
   UE->max_pos_acc = get_nrUE_params()->time_sync_I
                         ? get_nrUE_params()->ntn_init_time_drift * 1e-6 * fp->samples_per_frame / get_nrUE_params()->time_sync_I
                         : 0;
@@ -297,6 +302,7 @@ static void *UE_fd_thread(void *arg)
   enum stream_status_e stream_status = STREAM_STATUS_UNSYNC;
   int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRAME] = {0};
   bool stats_printed = false;
+  bool sl_stats_printed = false;
   int shiftForNextFrame = 0;
   uint32_t ta_samples = UINT32_MAX;
   uint32_t sync_req = 0;
@@ -333,8 +339,7 @@ static void *UE_fd_thread(void *arg)
       f->rrc_next_frame = next_slot / nb_slot_frame;
       stream_status = STREAM_STATUS_UNSYNC;
       memset(tx_wait_for_dlsch, 0, sizeof(tx_wait_for_dlsch));
-      for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)
-        dynamic_barrier_reset(&UE->process_slot_tx_barriers[i]);
+      nr_ue_reset_tx_barriers(UE);
       ta_samples = UINT32_MAX;
       // As after a monolithic sync: the TA of a previous connection does not apply.
       UE->timing_advance = 0;
@@ -434,7 +439,11 @@ static void *UE_fd_thread(void *arg)
     notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
     nr_rxtx_thread_data_t *curMsgRx = NotifiedFifoData(newRx);
     *curMsgRx = (nr_rxtx_thread_data_t){.proc = curMsg.proc, .UE = UE};
-    const int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed);
+    // the Low-PHY delivers the whole slot: no PDCCH symbols to receive first
+    UE_dl_slot_indication(UE, &curMsgRx->proc, &curMsgRx->phy_data);
+    UE_pdcch_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data);
+    const int ret =
+        UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
     if (ret != INT_MAX)
       shiftForNextFrame = ret;
 
@@ -463,17 +472,18 @@ static void *UE_fd_thread(void *arg)
     }
 
     // writeBlockSize 0: processSlotTX()'s RU_write() does nothing, the Low-PHY transmits.
-    notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), 0, 0, fd_process_slot_tx);
-    nr_rxtx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
-    *curMsgTx = (nr_rxtx_thread_data_t){.proc = curMsg.proc, .UE = UE, .writeBlockSize = 0, .ul_actors = f->ul_actors};
-    const int slot_tx = curMsgTx->proc.nr_slot_tx;
-    const uint64_t saf = abs_slot_tx;
-    const int wait_prev = stream_status == STREAM_STATUS_SYNCED ? 1 : 0;
-    curMsgTx->next_barrier = &UE->process_slot_tx_barriers[(saf + 1) % NUM_PROCESS_SLOT_TX_BARRIERS];
-    dynamic_barrier_update(&UE->process_slot_tx_barriers[saf % NUM_PROCESS_SLOT_TX_BARRIERS],
-                           tx_wait_for_dlsch[slot_tx] + wait_prev,
-                           start_process_slot_tx,
-                           newTx);
+    const int slot_tx = curMsg.proc.nr_slot_tx;
+    nr_ue_schedule_tx_slot(UE,
+                           &curMsg.proc,
+                           0,
+                           0,
+                           f->ul_actors,
+                           abs_slot_tx,
+                           abs_slot_tx + 1,
+                           tx_wait_for_dlsch[slot_tx],
+                           stream_status == STREAM_STATUS_SYNCED,
+                           fd_process_slot_tx_pusch,
+                           fd_process_slot_tx);
     stream_status = STREAM_STATUS_SYNCED;
     tx_wait_for_dlsch[slot_tx] = 0;
   }
