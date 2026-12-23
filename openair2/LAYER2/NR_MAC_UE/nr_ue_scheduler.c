@@ -2106,8 +2106,9 @@ static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
   }
 
   release_ul_config(ulcfg_pdu, false);
-  // only use PUSCH if any mux is done otherwise send PUCCH
-  return mux_done;
+  // the CSI report of the PUSCH takes the place of the one of the PUCCH (TS 38.213 9): the PUCCH is not transmitted either.
+  // Otherwise, only use PUSCH if any mux is done
+  return mux_done || (csi_present && pucch->n_harq == 0);
 }
 
 static void nr_ue_pucch_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame, int slot)
