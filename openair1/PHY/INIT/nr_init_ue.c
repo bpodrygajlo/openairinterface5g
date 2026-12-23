@@ -506,7 +506,8 @@ void nr_ue_dl_jobs_init(PHY_VARS_NR_UE *ue, tpool_t *tpool)
   void *scratch[ue->pdsch_num_scratch];
   for (int i = 0; i < ue->pdsch_num_scratch; i++)
     scratch[i] = &ue->pdsch_scratch[i];
-  job_runner_init(&ue->dl_jobs, tpool, ue->pdsch_num_scratch, scratch);
+  // rxdata holds one frame: a slot parked longer would be overwritten before it is processed
+  job_runner_init(&ue->dl_jobs, tpool, ue->pdsch_num_scratch, scratch, ue->frame_parms.slots_per_frame / 2);
 }
 
 void init_phy_nr_measurements(PHY_VARS_NR_UE *ue)

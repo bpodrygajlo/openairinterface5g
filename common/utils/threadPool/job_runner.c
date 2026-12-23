@@ -7,14 +7,19 @@
 #include "pthread_utils.h"
 #include "common/utils/utils.h"
 
-void job_runner_init(job_runner_t *runner, tpool_t *tpool, int num_resources, void *const *resources)
+void job_runner_init(job_runner_t *runner, tpool_t *tpool, int num_resources, void *const *resources, int max_parked)
 {
   AssertFatal(num_resources > 0, "a job runner needs at least one resource\n");
-  *runner = (job_runner_t){.tpool = tpool, .num_free = num_resources};
+  *runner = (job_runner_t){.tpool = tpool, .num_free = num_resources, .max_parked = max_parked};
   pthread_mutex_init(&runner->mutex, NULL);
   pthread_cond_init(&runner->idle, NULL);
   runner->free_resources = calloc_or_fail(num_resources, sizeof(*runner->free_resources));
   memcpy(runner->free_resources, resources, num_resources * sizeof(*runner->free_resources));
+}
+
+void job_runner_set_prio(job_runner_t *runner, tpool_prio_t prio)
+{
+  runner->prio = prio;
 }
 
 void job_runner_free(job_runner_t *runner)
@@ -37,25 +42,31 @@ static void start_job(job_runner_t *runner, job_t *job, void *resource)
 {
   job->resource = resource;
   if (runner->tpool)
-    pushTpool(runner->tpool, (task_t){.func = run_job, .args = job});
+    pushTpool_prio(runner->tpool, (task_t){.func = run_job, .args = job}, runner->prio);
   else
     run_job(job);
 }
 
-void job_runner_submit(job_runner_t *runner, job_t *job)
+bool job_runner_submit(job_runner_t *runner, job_t *job)
 {
   job->runner = runner;
   job->next = NULL;
   mutexlock(runner->mutex);
+  if (runner->num_free == 0 && runner->num_parked == runner->max_parked) {
+    runner->num_refused++;
+    mutexunlock(runner->mutex);
+    return false;
+  }
   runner->busy++;
   if (runner->num_free == 0) {
+    runner->num_parked++;
     if (runner->parked_last)
       runner->parked_last->next = job;
     else
       runner->parked_first = job;
     runner->parked_last = job;
     mutexunlock(runner->mutex);
-    return;
+    return true;
   }
   void *resource = runner->free_resources[--runner->num_free];
   mutexunlock(runner->mutex);
@@ -63,6 +74,7 @@ void job_runner_submit(job_runner_t *runner, job_t *job)
   // inline: also wait for the parts completing elsewhere
   if (!runner->tpool)
     job_runner_wait_idle(runner);
+  return true;
 }
 
 /// The resource goes to the oldest parked job, or back to the free ones
@@ -72,6 +84,7 @@ static void return_resource(job_runner_t *runner, void *resource)
   runner->busy--;
   job_t *job = runner->parked_first;
   if (job) {
+    runner->num_parked--;
     runner->parked_first = job->next;
     if (!runner->parked_first)
       runner->parked_last = NULL;

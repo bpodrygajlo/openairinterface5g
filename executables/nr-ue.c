@@ -1021,7 +1021,19 @@ nr_rxtx_thread_data_t *nr_ue_new_dl_slot(void)
 
 void nr_ue_submit_dl_slot(PHY_VARS_NR_UE *UE, nr_rxtx_thread_data_t *msg)
 {
-  job_runner_submit(&UE->dl_jobs, &msg->dl_job);
+  if (job_runner_submit(&UE->dl_jobs, &msg->dl_job))
+    return;
+  LOG_W(NR_PHY,
+        "[UE %d] %d.%d DL slot dropped, processing is too late (%lu dropped)\n",
+        UE->Mod_id,
+        msg->proc.frame_rx,
+        msg->proc.nr_slot_rx,
+        UE->dl_jobs.num_refused);
+  if (UE->sl_mode == SL_MODE2_SUPPORTED)
+    pssch_drop(UE, &msg->proc, &msg->phy_data);
+  else
+    pdsch_drop(UE, &msg->proc, &msg->phy_data);
+  UE_dl_release(&msg->dl_job);
 }
 
 void dummyWrite(PHY_VARS_NR_UE *UE, openair0_timestamp_t timestamp, int writeBlockSize)

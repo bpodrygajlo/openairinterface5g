@@ -4,6 +4,7 @@
 
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,9 +86,14 @@ static void push_tasks(tpool_t *tpool, const task_t *tasks, int n, tpool_prio_t 
       woken[num_woken++] = w;
     }
   }
+  if (num_woken > 0)
+    __atomic_add_fetch(&tpool->num_signalling, 1, __ATOMIC_RELAXED);
   mutexunlock(tpool->mutex);
+  if (num_woken == 0)
+    return;
   for (int i = 0; i < num_woken; i++)
     condsignal(woken[i]->cond);
+  __atomic_sub_fetch(&tpool->num_signalling, 1, __ATOMIC_RELEASE);
 }
 
 void pushTpool_prio(tpool_t *tpool, task_t task, tpool_prio_t prio)
@@ -216,7 +222,9 @@ void abortTpool(tpool_t* tpool)
       int rc = pthread_join(tpool->t_arr[i], NULL);
       DevAssert(rc == 0);
     }
-    // the last tasks may signal the condition of a worker that has ended: destroy them after every worker
+    // the last pushes, from a worker or another thread, may still signal the condition of a worker that has ended
+    while (__atomic_load_n(&tpool->num_signalling, __ATOMIC_ACQUIRE) > 0)
+      sched_yield();
     for (int i = 0; i < tpool->len_thr; ++i)
       conddestroy(tpool->workers[i].cond);
 

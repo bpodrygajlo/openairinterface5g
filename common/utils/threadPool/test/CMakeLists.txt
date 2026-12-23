@@ -11,3 +11,8 @@ add_executable(test_job_runner test_job_runner.c)
 add_dependencies(tests test_job_runner)
 target_link_libraries(test_job_runner PRIVATE thread-pool pthread LOG minimal_lib)
 add_test(NAME test_job_runner COMMAND ./test_job_runner)
+
+add_executable(test_task_step test_task_step.c)
+add_dependencies(tests test_task_step)
+target_link_libraries(test_task_step PRIVATE thread-pool pthread LOG minimal_lib)
+add_test(NAME test_task_step COMMAND ./test_task_step)

@@ -1394,7 +1394,8 @@ int main(int argc, char **argv)
             .proc = &UE_proc,
             .phy_data = &phy_data,
         };
-        job_runner_submit(&UE->dl_jobs, &dl_job.job);
+        const bool submitted = job_runner_submit(&UE->dl_jobs, &dl_job.job);
+        DevAssert(submitted);
         //----------------------------------------------------------
         //---------------------- count errors ----------------------
         //----------------------------------------------------------

@@ -5,7 +5,7 @@
 /*! \file job_runner.h
  * \brief Jobs in the thread pool, each holding one of a fixed set of resources (e.g. scratch buffers) from its start
  * until its last reference is dropped. A job submitted while every resource is held is parked until one is returned,
- * in submission order.
+ * in submission order. The number of parked jobs is limited: beyond it the job is not taken.
  */
 
 #ifndef JOB_RUNNER_H
@@ -32,19 +32,28 @@ typedef struct job_runner_s {
   pthread_cond_t idle;
   /// NULL: a job runs in the submitting thread, which waits for its end
   tpool_t *tpool;
+  /// of the jobs, inherited by the tasks they push
+  tpool_prio_t prio;
   /// started or parked
   int busy;
   int num_free;
   void **free_resources;
+  int max_parked;
+  int num_parked;
+  /// jobs not taken
+  uint64_t num_refused;
   job_t *parked_first;
   job_t *parked_last;
 } job_runner_t;
 
-/// At most num_resources jobs in flight. tpool NULL: jobs run inline.
-void job_runner_init(job_runner_t *runner, tpool_t *tpool, int num_resources, void *const *resources);
+/// At most num_resources jobs in flight and max_parked waiting ones. tpool NULL: jobs run inline.
+void job_runner_init(job_runner_t *runner, tpool_t *tpool, int num_resources, void *const *resources, int max_parked);
+/// Priority of the jobs submitted from now on, TPOOL_PRIO_NORMAL by default
+void job_runner_set_prio(job_runner_t *runner, tpool_prio_t prio);
 void job_runner_free(job_runner_t *runner);
-/// Starts job with a free resource, or parks it
-void job_runner_submit(job_runner_t *runner, job_t *job);
+/// Starts job with a free resource, or parks it. Returns false if max_parked jobs are parked already: the job stays
+/// with the caller, its run() and release() are not called.
+bool job_runner_submit(job_runner_t *runner, job_t *job);
 /// Waits for the end of every submitted job
 void job_runner_wait_idle(job_runner_t *runner);
 void job_hold(job_t *job);

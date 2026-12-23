@@ -4,6 +4,7 @@
 
 /* Job runner: at most one job per resource in flight, parking, every job released once */
 
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,12 +86,12 @@ static int run_case(const char *name, char *pool_config, int num_parallel, int n
   void *resources[MAX_RESOURCES];
   for (int i = 0; i < num_scratch; i++)
     resources[i] = &scratch_busy[i];
-  job_runner_init(&runner, inline_mode ? NULL : pool, num_scratch, resources);
+  job_runner_init(&runner, inline_mode ? NULL : pool, num_scratch, resources, num_jobs);
   test_job_t *jobs = calloc(num_jobs, sizeof(*jobs));
   int max_busy = 0;
   for (int i = 0; i < num_jobs; i++) {
     jobs[i].job = (job_t){.run = run, .release = release};
-    job_runner_submit(&runner, &jobs[i].job);
+    CHECK(job_runner_submit(&runner, &jobs[i].job), "%s: job %d refused", name, i);
     pthread_mutex_lock(&runner.mutex);
     if (runner.busy > max_busy)
       max_busy = runner.busy;
@@ -118,6 +119,51 @@ static int run_case(const char *name, char *pool_config, int num_parallel, int n
   return max_busy;
 }
 
+static sem_t gate, started;
+
+static void run_blocked(job_t *job)
+{
+  sem_post(&started);
+  sem_wait(&gate);
+}
+
+static void release_count(job_t *job)
+{
+  __atomic_add_fetch(&released, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Beyond the limit of parked jobs, a job is refused: it neither runs nor is released */
+static void test_refused(void)
+{
+  tpool_t tp;
+  initNamedTpool("-1,-1", &tp, false, "test");
+  sem_init(&gate, 0, 0);
+  sem_init(&started, 0, 0);
+  released = 0;
+  job_runner_t runner;
+  void *resource = &runner;
+  job_runner_init(&runner, &tp, 1, &resource, 2);
+  job_t jobs[5];
+  for (int i = 0; i < 5; i++)
+    jobs[i] = (job_t){.run = run_blocked, .release = release_count};
+  CHECK(job_runner_submit(&runner, &jobs[0]), "first job refused");
+  sem_wait(&started);
+  CHECK(job_runner_submit(&runner, &jobs[1]) && job_runner_submit(&runner, &jobs[2]), "job refused below the limit");
+  CHECK(!job_runner_submit(&runner, &jobs[3]) && !job_runner_submit(&runner, &jobs[4]), "job taken above the limit");
+  CHECK(runner.num_refused == 2, "%lu jobs refused", (unsigned long)runner.num_refused);
+  for (int i = 0; i < 3; i++)
+    sem_post(&gate);
+  job_runner_wait_idle(&runner);
+  CHECK(released == 3, "%d jobs released", released);
+  sem_post(&gate);
+  CHECK(job_runner_submit(&runner, &jobs[3]), "job refused by an idle runner");
+  job_runner_free(&runner);
+  CHECK(released == 4, "%d jobs released", released);
+  abortTpool(&tp);
+  sem_destroy(&gate);
+  sem_destroy(&started);
+}
+
 int main(void)
 {
   logInit();
@@ -135,6 +181,8 @@ int main(void)
   run_case("inline", "-1,-1", 0, 50, 2);
   // no worker: tasks run in the pushing thread
   run_case("parallel 2, no worker", "n", 2, 50, 2);
+
+  test_refused();
 
   if (failures) {
     fprintf(stderr, "%d failures\n", failures);

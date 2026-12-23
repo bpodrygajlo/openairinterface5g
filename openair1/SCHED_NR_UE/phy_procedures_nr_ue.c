@@ -1306,6 +1306,17 @@ static void prepare_common_dlsch(NR_UE_DLSCH_t *dlsch, pdsch_scratch_t *scratch,
   dlsch->harq = harq;
 }
 
+void pdsch_drop(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data)
+{
+  // the TX slot of the feedback waits for this slot, see UE_pdcch_preprocessing()
+  const NR_UE_DLSCH_t *dlsch = &phy_data->dlsch[0];
+  const int k1 = phy_data->dlsch_config.k1_feedback;
+  if (dlsch->active && (dlsch->rnti_type == TYPE_C_RNTI_ || dlsch->rnti_type == TYPE_RA_RNTI_) && k1) {
+    const int feedback_slot = proc->nr_slot_rx + k1 + proc->frame_rx * ue->frame_parms.slots_per_frame;
+    dynamic_barrier_join(&ue->process_slot_tx_barriers[feedback_slot % NUM_PROCESS_SLOT_TX_BARRIERS]);
+  }
+}
+
 void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, job_t *job)
 {
   int frame_rx = proc->frame_rx;

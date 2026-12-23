@@ -671,6 +671,12 @@ int nr_sl_psfch_feedback_abs_slot(const nr_phy_data_t *phy_data, const UE_nr_rxt
   return proc->nr_slot_rx + offset + proc->frame_rx * slots_per_frame;
   }
 
+void pssch_drop(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data)
+{
+  if (phy_data->sl_rx_action == SL_NR_CONFIG_TYPE_RX_PSSCH_SCI)
+    nr_ue_pssch_feedback_done(ue, proc, phy_data);
+}
+
 /* Sidelink counterpart of pdsch_processing(): DL slots run in parallel, so it
  * writes only this slot's phy_data and PSSCH scratch. */
 void pssch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, job_t *job)

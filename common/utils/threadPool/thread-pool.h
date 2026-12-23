@@ -47,6 +47,8 @@ typedef struct {
   /// sleeping workers, the last one to sleep is the first one woken up
   int *idle;
   int num_idle;
+  /// threads that signal the workers they woke, without the mutex
+  int num_signalling;
   bool stop;
 } tpool_t;
 

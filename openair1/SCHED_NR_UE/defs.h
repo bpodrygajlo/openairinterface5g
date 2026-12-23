@@ -72,6 +72,8 @@ uint32_t compute_csi_rm_unav_res(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_conf
 
 /// PDSCH of a DL slot in the job's scratch; each DLSCH decoding in flight holds a job reference
 void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, job_t *job);
+/// In place of pdsch_processing() for a slot that is not processed: its HARQ feedback is NACK
+void pdsch_drop(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data);
 
 void processSlotTX(void *arg);
 
@@ -141,6 +143,8 @@ void pscch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 void psfch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
 /// PSSCH of a sidelink slot in the job's scratch; the SLSCH decoding in flight holds a job reference
 void pssch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, job_t *job);
+/// In place of pssch_processing() for a slot that is not processed
+void pssch_drop(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, const nr_phy_data_t *phy_data);
 int nr_sl_psfch_feedback_abs_slot(const nr_phy_data_t *phy_data, const UE_nr_rxtx_proc_t *proc, int slots_per_frame);
 void phy_procedures_nrUE_SL_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_tx_t *phy_data, c16_t **txp);
 void nr_fill_sl_rx_indication(sl_nr_rx_indication_t *rx_ind,
