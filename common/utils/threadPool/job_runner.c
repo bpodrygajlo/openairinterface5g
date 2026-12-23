@@ -52,7 +52,7 @@ bool job_runner_submit(job_runner_t *runner, job_t *job)
   job->runner = runner;
   job->next = NULL;
   mutexlock(runner->mutex);
-  if (runner->num_free == 0 && runner->num_parked == runner->max_parked) {
+  if (runner->stopped || (runner->num_free == 0 && runner->num_parked == runner->max_parked)) {
     runner->num_refused++;
     mutexunlock(runner->mutex);
     return false;
@@ -104,6 +104,14 @@ void job_runner_wait_idle(job_runner_t *runner)
   while (runner->busy > 0)
     condwait(runner->idle, runner->mutex);
   mutexunlock(runner->mutex);
+}
+
+void job_runner_stop(job_runner_t *runner)
+{
+  mutexlock(runner->mutex);
+  runner->stopped = true;
+  mutexunlock(runner->mutex);
+  job_runner_wait_idle(runner);
 }
 
 void job_hold(job_t *job)

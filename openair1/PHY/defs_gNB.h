@@ -19,6 +19,7 @@
 #include "PHY/CODING/nrLDPC_extern.h"
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi_nr_interface_scf.h"
+#include "common/utils/threadPool/job_runner.h"
 #include "common/utils/threadPool/task_ans.h"
 
 /// 2-layer PUSCH detector. LBEST is 0 so an unconfigured gNB gets the default.
@@ -506,7 +507,9 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t pucch23_proc_rx;
 
   notifiedFIFO_t resp_L1;
-  notifiedFIFO_t L1_tx_out;
+  /// TX slots: one at a time and in order, for the MAC scheduler, the buffers of the slot and the TX write
+  job_runner_t tx_jobs;
+  struct NR_Sched_Rsp *sched_response;
   notifiedFIFO_t L1_rx_out;
   tpool_t threadPool;
   /// REs per task of the PDSCH and PUSCH processing, 0: NR_RE_PER_TASK
@@ -517,8 +520,6 @@ typedef struct PHY_VARS_gNB_s {
   int dmrs_num_antennas_per_thread;
   pthread_t L1_rx_thread;
   int L1_rx_thread_core;
-  pthread_t L1_tx_thread;
-  int L1_tx_thread_core;
   void *scopeData;
 } PHY_VARS_gNB;
 

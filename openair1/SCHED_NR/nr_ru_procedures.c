@@ -126,71 +126,34 @@ void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa, 
     stop_meas(&ru->ofdm_mod_stats);
 }
 
-// core routine for FEP TX, called from threads in RU TX thread-pool 
-void nr_feptx(void *arg)
+/// OFDM modulation of an antenna, or of half of its slot
+static void nr_feptx(void *arg, int item)
 {
-  feptx_cmd_t *feptx = (feptx_cmd_t *)arg;
-
-  RU_t *ru = feptx->ru;
-  int slot = feptx->slot;
-  int aa = feptx->aid;
-  int startSymbol = feptx->startSymbol;
-  int numSymbols = feptx->numSymbols;
-
-  ////////////FEPTX////////////
-  const NR_DL_FRAME_PARMS *fp = &ru->gNB_list[0]->frame_parms;
-  nr_feptx0(ru, slot, startSymbol, numSymbols, aa, ru->gNB_list[0]->common_vars.txdataF[aa], fp->N_RB_DL * NR_NB_SC_PER_RB);
-
-  // Task completed in //
-  completed_task_ans(feptx->ans);
+  RU_t *ru = arg;
+  const PHY_VARS_gNB *gNB = ru->gNB_list[0];
+  const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
+  const int num_parts = ru->half_slot_parallelization > 0 ? 2 : 1;
+  const int num_symbols = fp->symbols_per_slot / num_parts;
+  const int aa = item / num_parts;
+  const int first_symbol = (item % num_parts) * num_symbols;
+  nr_feptx0(ru, ru->feptx.slot, first_symbol, num_symbols, aa, gNB->common_vars.txdataF[aa], fp->N_RB_DL * NR_NB_SC_PER_RB);
 }
 
-// RU FEP TX using thread-pool
-void nr_feptx_tp(RU_t *ru, int frame_tx, int slot)
+static void nr_feptx_done(void *arg)
 {
-  nfapi_nr_config_request_scf_t *cfg = &ru->gNB_list[0]->gNB_config;
-
-  if (nr_slot_select(cfg, frame_tx, slot) == NR_UPLINK_SLOT)
-    return;
-  start_meas(&ru->ofdm_total_stats);
-
-  int nt = ru->gNB_list[0]->common_vars.num_tx_bb;
-  size_t const sz = nt + (ru->half_slot_parallelization > 0) * nt;
-  feptx_cmd_t arr[sz];
-  task_ans_t ans;
-  init_task_ans(&ans, sz);
-
-  int nbfeptx = 0;
-  for (int aid = 0; aid < nt; aid++) {
-    feptx_cmd_t *feptx_cmd = &arr[nbfeptx];
-    feptx_cmd->ans = &ans;
-    feptx_cmd->aid = aid;
-    feptx_cmd->ru = ru;
-    feptx_cmd->slot = slot;
-    feptx_cmd->startSymbol = 0;
-    feptx_cmd->numSymbols =
-        (ru->half_slot_parallelization > 0) ? ru->nr_frame_parms->symbols_per_slot >> 1 : ru->nr_frame_parms->symbols_per_slot;
-
-    task_t t = {.func = nr_feptx, .args = feptx_cmd};
-    pushTpool(ru->threadPool, t);
-    nbfeptx++;
-    if (ru->half_slot_parallelization > 0) {
-      feptx_cmd_t *feptx_cmd = &arr[nbfeptx];
-      feptx_cmd->ans = &ans;
-      feptx_cmd->aid = aid;
-      feptx_cmd->ru = ru;
-      feptx_cmd->slot = slot;
-      feptx_cmd->startSymbol = ru->nr_frame_parms->symbols_per_slot >> 1;
-      feptx_cmd->numSymbols = ru->nr_frame_parms->symbols_per_slot >> 1;
-
-      task_t t = {.func = nr_feptx, .args = feptx_cmd};
-      pushTpool(ru->threadPool, t);
-      nbfeptx++;
-    }
-  }
-  join_task_ans(&ans);
-
+  RU_t *ru = arg;
   stop_meas(&ru->ofdm_total_stats);
+  ru->feptx.done(ru->feptx.done_arg);
+}
+
+void nr_feptx_start(RU_t *ru, int slot, void (*done)(void *done_arg), void *done_arg)
+{
+  start_meas(&ru->ofdm_total_stats);
+  ru->feptx.slot = slot;
+  ru->feptx.done = done;
+  ru->feptx.done_arg = done_arg;
+  const int num_items = ru->gNB_list[0]->common_vars.num_tx_bb * (ru->half_slot_parallelization > 0 ? 2 : 1);
+  parallel_step_start(&ru->feptx.step, ru->threadPool, num_items, num_items, nr_feptx, nr_feptx_done, ru);
 }
 
 // core RX FEP routine, called by threads in RU thread-pool

@@ -17,6 +17,7 @@
 #include "nfapi_nr_interface_scf.h"
 #include "common/utils/threadPool/task_ans.h"
 #include "common/utils/threadPool/thread-pool.h"
+#include "common/utils/threadPool/task_step.h"
 #include "common/utils/threadPool/notified_fifo.h"
 
 #define MAX_BANDS_PER_RRU 4
@@ -146,15 +147,13 @@ typedef struct {
  task_ans_t *ans;
 } feprx_cmd_t;
 
+/// OFDM modulation of the TX slot in progress (nrRU)
 typedef struct {
- int aid;
- int beam;
- struct RU_t_s *ru;
- int slot; 
- int startSymbol;
- int numSymbols;
- task_ans_t *ans;
-} feptx_cmd_t;
+  parallel_step_t step;
+  int slot;
+  void (*done)(void *done_arg);
+  void *done_arg;
+} nr_feptx_t;
 
 #define RU_RX_SLOT_DEPTH 4
 typedef struct RU_proc_t_s {
@@ -375,6 +374,7 @@ typedef enum {
 typedef struct RU_t_s {
   /// ThreadPool for RU        
   tpool_t *threadPool;
+  nr_feptx_t feptx;
   /// index of this ru
   uint32_t idx;
   /// pointer to first RU

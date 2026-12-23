@@ -12,6 +12,10 @@ void configure_nr_nfapi_pnf(char *vnf_ip_addr, int vnf_p5_port, char *pnf_ip_add
 
 void oai_subframe_ind(uint16_t sfn, uint16_t sf);
 struct NR_Sched_Rsp;
+/// RFsim can run faster than realtime. However, we need to give the VNF some time to send an answer, so the PNF can run
+/// faster than realtime, but it should not too much. Called for each slot by the thread reading the radio, this function
+/// sleeps up to a slot length.
+void pnf_rfsim_slow_down(int mu);
 int handle_nr_slot_ind(const nfapi_nr_slot_indication_scf_t *ind, struct NR_Sched_Rsp *resp);
 void sfnslot_add_slot(int mu, uint16_t *sfn, uint16_t *slot, int offset);
 

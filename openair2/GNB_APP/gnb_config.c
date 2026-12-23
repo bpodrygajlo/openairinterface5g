@@ -877,8 +877,8 @@ void RCconfig_NR_L1(void)
       gNB->srs_thres = *gpd(params, np, L1_SRS_DTX_THRESHOLD)->uptr;
       gNB->max_ldpc_iterations = *gpd(params, np, L1_MAX_LDPC_ITERATIONS)->uptr;
       gNB->L1_rx_thread_core = *gpd(params, np, L1_RX_THREAD_CORE)->iptr;
-      gNB->L1_tx_thread_core = *gpd(params, np, L1_TX_THREAD_CORE)->iptr;
-      LOG_I(NR_PHY, "thread cores for L1_RX %d L1_TX %d\n", gNB->L1_rx_thread_core, gNB->L1_tx_thread_core);
+      if (*gpd(params, np, L1_TX_THREAD_CORE)->iptr != -1)
+        LOG_W(NR_PHY, "%s is not used: the TX slots run in the thread pool, see --thread-pool\n", L1_TX_THREAD_CORE);
       // PUSCH symbols per thread need to be calculated by how many threads we have
       gNB->num_pusch_symbols_per_thread = *gpd(params, np, L1_NUM_RX_SYM_PER_THREAD)->iptr;
       gNB->re_per_task = *gpd(params, np, L1_RE_PER_TASK)->uptr;

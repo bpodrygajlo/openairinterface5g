@@ -38,6 +38,7 @@
 #include "common/ran_context.h"
 #include "common/utils/LOG/log.h"
 #include "executables/softmodem-common.h"
+#include "nfapi/oai_integration/nfapi_pnf.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "nfapi_nr_interface_scf.h"
 #include "notified_fifo.h"
@@ -49,35 +50,60 @@
 #define L1STATSSTRLEN 16384
 static void rx_func(processingData_L1_t *param);
 
-/* split 7.2: C-plane and DL U-plane through the fhi_72 library */
-static void tx_split72(PHY_VARS_gNB *gNB, nr_slot_type_t slot_type, int frame_tx, int slot_tx)
+/// TX slot: MAC scheduler, trigger of the RX slot, generation, front end and TX write
+typedef struct {
+  job_t job; // first: resource is the NR_Sched_Rsp_t
+  processingData_L1tx_t info;
+  nr_slot_type_t slot_type;
+} L1_tx_job_t;
+
+/// End of the slot. TX jobs run one at a time: the radio gets the slots in order.
+static void tx_modulated(void *arg)
 {
-  const bool dl_slot = SLOT_HAS_DL(slot_type);
+  L1_tx_job_t *tx = arg;
+  PHY_VARS_gNB *gNB = tx->info.gNB;
+  if (!gNB->fhi72_transport) {
+    RU_t *ru = gNB->RU_list[0];
+    // beam API - fill TX and/or RX beam IDs
+    if (gNB->common_vars.beam_id)
+      ru->fh_south_ctrl(ru, tx->info.frame, tx->info.slot, tx->info.timestamp_tx);
+    // DL is also sent in UL slots with continuous TX and rfsim
+    if (SLOT_HAS_DL(tx->slot_type) || get_softmodem_params()->continuous_tx || IS_SOFTMODEM_RFSIM)
+      ru->fh_south_out(ru, tx->info.frame, tx->info.slot, tx->info.timestamp_tx);
+  }
+  STOP_MEAS_FULL_SLOT(&gNB->l1_tx_proc, tx->slot_type, NR_DOWNLINK_SLOT);
+  job_drop(&tx->job);
+}
+
+/// The DL slot is in txdataF. Split 7.2: C-plane and DL U-plane through the fhi_72 library. Other splits: IDFT, then
+/// control and TX through the RU.
+static void tx_generated(void *arg)
+{
+  L1_tx_job_t *tx = arg;
+  PHY_VARS_gNB *gNB = tx->info.gNB;
+  const int frame = tx->info.frame;
+  const int slot = tx->info.slot;
+  const bool dl_slot = SLOT_HAS_DL(tx->slot_type);
+  if (dl_slot) {
+    STOP_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx->slot_type, NR_DOWNLINK_SLOT);
+    trace_dl_output_signal(gNB, frame, slot);
+  }
   fhi72_transport_t *t = gNB->fhi72_transport;
   // beam API - fill TX and/or RX beam IDs
-  if (gNB->common_vars.beam_id)
-    t->cp(&t->s7cfg, gNB->common_vars.beam_id, frame_tx, slot_tx);
-  if (dl_slot) // xran sends DL U-plane only in DL/mixed slots
-    t->dl_up(&t->s7cfg, gNB->common_vars.txdataF, frame_tx, slot_tx);
+  if (t && gNB->common_vars.beam_id)
+    t->cp(&t->s7cfg, gNB->common_vars.beam_id, frame, slot);
+  if (!dl_slot)
+    tx_modulated(tx);
+  else if (t)
+    t->dl_up(&t->s7cfg, gNB->common_vars.txdataF, frame, slot, tx_modulated, tx);
+  else
+    nr_feptx_start(gNB->RU_list[0], slot, tx_modulated, tx);
 }
 
-/* other splits: precoding, BF and IDFT, control and TX through the RU */
-static void tx_split8(PHY_VARS_gNB *gNB, nr_slot_type_t slot_type, int frame_tx, int slot_tx, uint64_t timestamp_tx)
+static void tx_func(job_t *job)
 {
-  const bool dl_slot = SLOT_HAS_DL(slot_type);
-  RU_t *ru = gNB->RU_list[0];
-  if (dl_slot)
-    ru->feptx_ofdm(ru, frame_tx, slot_tx);
-  // beam API - fill TX and/or RX beam IDs
-  if (gNB->common_vars.beam_id)
-    ru->fh_south_ctrl(ru, frame_tx, slot_tx, timestamp_tx);
-  // DL is also sent in UL slots with continuous TX and rfsim
-  if (dl_slot || get_softmodem_params()->continuous_tx || IS_SOFTMODEM_RFSIM)
-    ru->fh_south_out(ru, frame_tx, slot_tx, timestamp_tx);
-}
-
-static void tx_func(processingData_L1tx_t *info)
-{
+  L1_tx_job_t *tx = (L1_tx_job_t *)job;
+  const processingData_L1tx_t *info = &tx->info;
   int frame_tx = info->frame;
   int slot_tx = info->slot;
   int frame_rx = info->frame_rx;
@@ -85,7 +111,8 @@ static void tx_func(processingData_L1tx_t *info)
   LOG_D(NR_PHY, "%d.%d running tx_func\n", frame_tx, slot_tx);
   PHY_VARS_gNB *gNB = info->gNB;
   NR_IF_Module_t *ifi = gNB->if_inst;
-  nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
+  tx->slot_type = nr_slot_select(&gNB->gNB_config, frame_tx, slot_tx);
+  START_MEAS_FULL_SLOT(&gNB->l1_tx_proc, tx->slot_type, NR_DOWNLINK_SLOT);
 
   T(T_GNB_PHY_DL_TICK, T_INT(gNB->Mod_id), T_INT(frame_tx), T_INT(slot_tx));
 
@@ -100,18 +127,13 @@ static void tx_func(processingData_L1tx_t *info)
                                         .sfn = frame_tx,
                                         .slot = slot_tx};
   start_meas(&gNB->slot_indication_stats);
-  // this variable is very big (multiple MB), so we put it into static storage
-  // to not overflow the stack while still having it in local (function) scope
-  // also, tx_func() is only executed by one thread, serially
-  static NR_Sched_Rsp_t sched_response;
-  ifi->nr_slot_indication(&ind, &sched_response);
+  NR_Sched_Rsp_t *sched_response = job->resource;
+  ifi->nr_slot_indication(&ind, sched_response);
   stop_meas(&gNB->slot_indication_stats);
-
-  info->gNB = gNB;
 
   // At this point, MAC scheduler just ran, including scheduling
   // PRACH/PUCCH/PUSCH, so trigger RX chain processing
-  nr_save_ul_tti_req(gNB, &sched_response.UL_tti_req);
+  nr_save_ul_tti_req(gNB, &sched_response->UL_tti_req);
   LOG_D(NR_PHY, "Trigger RX for %d.%d\n", frame_rx, slot_rx);
   notifiedFIFO_elt_t *res = newNotifiedFIFO_elt(sizeof(processingData_L1_t), 0, &gNB->resp_L1, NULL);
   processingData_L1_t *syncMsg = NotifiedFifoData(res);
@@ -122,17 +144,44 @@ static void tx_func(processingData_L1tx_t *info)
   res->key = slot_rx;
   pushNotifiedFIFO(&gNB->resp_L1, res);
 
-  nr_slot_type_t tx_slot_type = nr_slot_select(cfg, frame_tx, slot_tx);
-  if (SLOT_HAS_DL(tx_slot_type)) {
-    START_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT);
-    phy_procedures_gNB_TX(gNB, &sched_response.DL_req, &sched_response.TX_req, &sched_response.UL_dci_req, frame_tx, slot_tx);
-    STOP_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx_slot_type, NR_DOWNLINK_SLOT);
+  job_hold(job); // dropped by tx_modulated()
+  if (SLOT_HAS_DL(tx->slot_type)) {
+    START_MEAS_FULL_SLOT(&gNB->gnb_tx_procedures_stats, tx->slot_type, NR_DOWNLINK_SLOT);
+    phy_procedures_gNB_TX_start(gNB,
+                                &sched_response->DL_req,
+                                &sched_response->TX_req,
+                                &sched_response->UL_dci_req,
+                                frame_tx,
+                                slot_tx,
+                                tx_generated,
+                                tx);
+  } else {
+    tx_generated(tx);
   }
+}
 
-  if (gNB->fhi72_transport)
-    tx_split72(gNB, tx_slot_type, frame_tx, slot_tx);
-  else
-    tx_split8(gNB, tx_slot_type, frame_tx, slot_tx, info->timestamp_tx);
+static void tx_release(job_t *job)
+{
+  free(job);
+}
+
+bool gNB_push_tx_job(PHY_VARS_gNB *gNB, int frame_tx, int slot_tx, int frame_rx, int slot_rx, uint64_t timestamp_tx)
+{
+  if (NFAPI_MODE == NFAPI_MODE_PNF && IS_SOFTMODEM_RFSIM)
+    pnf_rfsim_slow_down(gNB->frame_parms.numerology_index);
+
+  L1_tx_job_t *tx = malloc_or_fail(sizeof(*tx));
+  *tx = (L1_tx_job_t){.job = {.run = tx_func, .release = tx_release},
+                      .info = {.gNB = gNB,
+                               .frame = frame_tx,
+                               .slot = slot_tx,
+                               .frame_rx = frame_rx,
+                               .slot_rx = slot_rx,
+                               .timestamp_tx = timestamp_tx}};
+  if (job_runner_submit(&gNB->tx_jobs, &tx->job))
+    return true;
+  free(tx);
+  return false;
 }
 
 void *L1_rx_thread(void *arg) 
@@ -152,24 +201,6 @@ void *L1_rx_thread(void *arg)
   }
   return NULL;
 }
-// Added for URLLC, requires MAC scheduling to be split from UL indication
-void *L1_tx_thread(void *arg) {
-  PHY_VARS_gNB *gNB = (PHY_VARS_gNB*)arg;
-
-  while (oai_exit == 0) {
-     notifiedFIFO_elt_t *res = pullNotifiedFIFO(&gNB->L1_tx_out);
-     if (res == NULL) // stopping condition, happens only when queue is freed
-       break;
-     processingData_L1tx_t *info = (processingData_L1tx_t *)NotifiedFifoData(res);
-     nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, info->frame, info->slot);
-     START_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
-     tx_func(info);
-     STOP_MEAS_FULL_SLOT(&gNB->l1_tx_proc, slot_type, NR_DOWNLINK_SLOT);
-     delNotifiedFIFO_elt(res);
-  }
-  return NULL;
-}
-
 static nfapi_nr_p7_message_header_t fapi_get_header(int phy_id, uint16_t message_id)
 {
   return (nfapi_nr_p7_message_header_t){.phy_id = phy_id, .message_id = message_id};
@@ -395,14 +426,17 @@ void init_gNB_Tpool(int inst)
 
   // L1 RX result FIFO
   initNotifiedFIFO(&gNB->resp_L1);
-  // L1 TX result FIFO
-  initNotifiedFIFO(&gNB->L1_tx_out);
   initNotifiedFIFO(&gNB->L1_rx_out);
+
+  // The MAC scheduler has to see every slot, so no TX slot is refused. Few can wait: the thread reading the radio waits
+  // for a free UL slot buffer, and the TX job with the scheduler of a later slot starts the processing of an UL slot.
+  void *sched_response = calloc_or_fail(1, sizeof(NR_Sched_Rsp_t));
+  job_runner_init(&gNB->tx_jobs, &gNB->threadPool, 1, &sched_response, INT_MAX);
+  job_runner_set_prio(&gNB->tx_jobs, TPOOL_PRIO_HIGH);
+  gNB->sched_response = sched_response;
 
   // create the RX thread responsible for RX processing start event (resp_L1 msg queue), then launch rx_func()
   threadCreate(&gNB->L1_rx_thread, L1_rx_thread, (void *)gNB, "L1_rx_thread", gNB->L1_rx_thread_core, OAI_PRIORITY_RT_MAX);
-  // create the TX thread responsible for TX processing start event (L1_tx_out msg queue), then launch tx_func()
-  threadCreate(&gNB->L1_tx_thread, L1_tx_thread, (void *)gNB, "L1_tx_thread", gNB->L1_tx_thread_core, OAI_PRIORITY_RT_MAX);
 
   if (!IS_SOFTMODEM_NOSTATS)
     threadCreate(&proc->L1_stats_thread, nrL1_stats_thread, (void *)gNB, "L1_stats", -1, OAI_PRIORITY_RT_LOW);
@@ -410,10 +444,10 @@ void init_gNB_Tpool(int inst)
 
 void term_gNB_Tpool(int inst) {
   PHY_VARS_gNB *gNB = RC.gNB[inst];
+  // no further TX slot: they start the RX ones
+  job_runner_stop(&gNB->tx_jobs);
   abortNotifiedFIFO(&gNB->resp_L1);
   pthread_join(gNB->L1_rx_thread, NULL);
-  abortNotifiedFIFO(&gNB->L1_tx_out);
-  pthread_join(gNB->L1_tx_thread, NULL);
   // after the L1 RX thread (its producer), before split7_thread, which may block in wait_free_rx_tti()
   abortNotifiedFIFO(&gNB->L1_rx_out);
 
@@ -491,6 +525,12 @@ void init_gNB()
     gNB->chest_time = get_softmodem_params()->chest_time;
     gNB->chest_freq = get_softmodem_params()->chest_freq;
   }
+}
+
+void free_gNB_jobs(PHY_VARS_gNB *gNB)
+{
+  job_runner_free(&gNB->tx_jobs);
+  free_and_zero(gNB->sched_response);
 }
 
 void stop_gNB(int nb_inst) {

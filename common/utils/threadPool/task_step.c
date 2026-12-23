@@ -26,7 +26,7 @@ void parallel_step_start(parallel_step_t *s,
     done(arg);
     return;
   }
-  num_tasks = min(num_tasks, min(num_items, tpool->len_thr));
+  num_tasks = min(num_tasks, min(num_items, tpool ? tpool->len_thr : 0));
   num_tasks = max(num_tasks, 1);
   s->run = run;
   s->arg = arg;
@@ -36,6 +36,7 @@ void parallel_step_start(parallel_step_t *s,
   task_t tasks[num_tasks];
   for (int i = 0; i < num_tasks; i++)
     tasks[i] = (task_t){.func = run_items, .args = s};
-  pushTpool_many(tpool, tasks, num_tasks - 1);
+  if (num_tasks > 1)
+    pushTpool_many(tpool, tasks, num_tasks - 1);
   run_items(s);
 }

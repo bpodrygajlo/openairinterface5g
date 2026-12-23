@@ -451,7 +451,7 @@ void fill_split7_2_config(const RU_t *ru)
   split7->tx_gain = ru->att_tx;
   split7->rx_freq = fp->ul_CarrierFreq;
   split7->rxdataF = ru->common.rxdataF;
-  split7->tpool = ru->threadPool;
+  split7->tpool = ru->threadPool ? ru->threadPool : &ru->gNB_list[0]->threadPool;
 
   const nfapi_nr_prach_config_t *prach_config = &config->prach_config;
   const nfapi_nr_tdd_table_t *tdd_table = &config->tdd_table;
@@ -620,21 +620,6 @@ static void ru_rx_slot(RU_t *ru, PHY_VARS_gNB *gNB, int frame_rx, int slot_rx)
   }
 }
 
-/* @brief push a TX job for the given slot to the gNB TX pipeline */
-void ru_push_tx_job(PHY_VARS_gNB *gNB, int frame_tx, int slot_tx, int frame_rx, int slot_rx, uint64_t timestamp_tx)
-{
-  notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(processingData_L1tx_t), 0, &gNB->L1_tx_out, NULL);
-  resTx->key = slot_tx;
-  processingData_L1tx_t *syncMsgTx = NotifiedFifoData(resTx);
-  *syncMsgTx = (processingData_L1tx_t){.gNB = gNB,
-                                       .frame = frame_tx,
-                                       .slot = slot_tx,
-                                       .frame_rx = frame_rx,
-                                       .slot_rx = slot_rx,
-                                       .timestamp_tx = timestamp_tx};
-  pushNotifiedFIFO(&gNB->L1_tx_out, resTx);
-}
-
 void *ru_thread(void *param)
 {
   static int ru_thread_status;
@@ -722,7 +707,8 @@ void *ru_thread(void *param)
       ru_rx_slot(ru, gNB, proc->frame_rx, proc->tti_rx);
     }
 
-    ru_push_tx_job(gNB, proc->frame_tx, proc->tti_tx, proc->frame_rx, proc->tti_rx, proc->timestamp_tx);
+    if (!gNB_push_tx_job(gNB, proc->frame_tx, proc->tti_tx, proc->frame_rx, proc->tti_rx, proc->timestamp_tx))
+      break; // L1 stopped
   }
 
   ru_thread_status = 0;
@@ -886,7 +872,6 @@ static void init_split8(RU_t *ru)
     case LOCAL_RF:   // this is an RU with integrated RF (RRU, gNB)
       AssertFatal(ru->function == gNodeB_3GPP, "ru->function %d not supported for LOCAL_RF\n", ru->function);
       ru->feprx = nr_fep_tp; // this is frequency-shift + DFTs
-      ru->feptx_ofdm = nr_feptx_tp; // this is fep with idft and precoding
       ru->feptx_prec = NULL;
       ru->nr_start_if = NULL; // no if interface
       ru->fh_south_in = rx_rf; // local synchronous RF RX
@@ -900,7 +885,6 @@ static void init_split8(RU_t *ru)
     case REMOTE_IF5: // the remote unit is IF5 RRU
       ru->feprx = nr_fep_tp; // this is frequency-shift + DFTs
       ru->feptx_prec = NULL; // need to do transmit Precoding + IDFTs
-      ru->feptx_ofdm = nr_feptx_tp; // need to do transmit Precoding + IDFTs
       ru->fh_south_in = fh_if5_south_in; // synchronous IF5 reception
       ru->fh_south_out = fh_if5_south_out; // synchronous IF5 transmission
       ru->start_rf = ru->ifdevice.eth_params.transp_preference == ETH_UDP_IF5_ECPRI_MODE ? start_streaming : NULL;

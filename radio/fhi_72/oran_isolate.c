@@ -18,9 +18,10 @@
 #include "common/ran_context.h"
 #include "common/utils/fsn.h"
 #include "common/utils/threadPool/task_ans.h"
+#include "common/utils/threadPool/task_step.h"
 #include "common/utils/system.h"
 #include "executables/softmodem-common.h"
-#include "executables/nr-softmodem.h" // ru_push_tx_job(), wait_free_rx_tti()
+#include "executables/nr-softmodem.h" // gNB_push_tx_job(), wait_free_rx_tti()
 
 // include the following file for VERSIONX, version of xran lib, to print it during
 // startup. Only relevant for printing, if it ever makes problem, remove this
@@ -182,48 +183,60 @@ static void oran_cp(split7_config_t *s7cfg, uint16_t **beam_id, int frame, int s
 }
 
 typedef struct {
-  task_ans_t *ans;
   int fft_size;
   c16_t *txdataF_ant;
   struct xran_buffer_list *srccp, *src; // of this antenna and slot
 } dl_up_job_t;
 
-static void dl_up_task(void *arg)
+/// DL U-plane of the slot being sent
+typedef struct {
+  parallel_step_t step;
+  dl_up_job_t jobs[XRAN_PORTS_NUM * XRAN_MAX_ANTENNA_NR];
+  split7_config_t *s7cfg;
+  int slot;
+  void (*done)(void *done_arg);
+  void *done_arg;
+} dl_up_t;
+
+static void dl_up_task(void *arg, int item)
 {
-  dl_up_job_t *j = arg;
+  const dl_up_job_t *j = &((dl_up_t *)arg)->jobs[item];
   xran_fh_tx_send_slot_ant(j->fft_size, j->txdataF_ant, j->srccp, j->src);
-  completed_task_ans(j->ans);
 }
 
-/* one task per (xran port, antenna) on the RU thread pool, the last one on this thread */
-static void oran_dl_up(split7_config_t *s7cfg, c16_t **txdataF, int frame, int slot)
+static void dl_up_done(void *arg)
+{
+  dl_up_t *up = arg;
+  split7_config_t *s7cfg = up->s7cfg;
+  STOP_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[up->slot], NR_DOWNLINK_SLOT);
+  up->done(up->done_arg);
+}
+
+/* one item per (xran port, antenna) */
+static void oran_dl_up(split7_config_t *s7cfg, c16_t **txdataF, int frame, int slot, void (*done)(void *), void *done_arg)
 {
   const struct xran_fh_init *fh_init = get_xran_fh_init();
   const int buf_id = (s7cfg->slots_per_frame * frame + slot) % XRAN_N_FE_BUF_LEN;
 
   START_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+  static dl_up_t up; // one slot at a time
+  up.s7cfg = s7cfg;
+  up.slot = slot;
+  up.done = done;
+  up.done_arg = done_arg;
   // OAI does not support multiple CC yet
-  dl_up_job_t jobs[XRAN_PORTS_NUM * XRAN_MAX_ANTENNA_NR];
   int num_jobs = 0;
   for (int xran_port = 0; xran_port < fh_init->xran_ports; xran_port++) {
     const struct xran_fh_config *fh_cfg = get_xran_fh_config(xran_port);
     oran_buf_list_t *bufs = get_xran_buffers(xran_port);
     const int fft_size = 1 << fh_cfg->perMu[fh_cfg->mu_number[0]].nDLFftSize;
     for (int ant_id = 0; ant_id < fh_cfg->neAxc; ant_id++)
-      jobs[num_jobs++] = (dl_up_job_t){.srccp = &bufs->srccp[ant_id][buf_id],
-                                       .src = &bufs->src[ant_id][buf_id],
-                                       .txdataF_ant = txdataF[ant_id + xran_port * fh_cfg->neAxc],
-                                       .fft_size = fft_size};
+      up.jobs[num_jobs++] = (dl_up_job_t){.srccp = &bufs->srccp[ant_id][buf_id],
+                                          .src = &bufs->src[ant_id][buf_id],
+                                          .txdataF_ant = txdataF[ant_id + xran_port * fh_cfg->neAxc],
+                                          .fft_size = fft_size};
   }
-
-  task_ans_t ans;
-  init_task_ans(&ans, num_jobs);
-  for (int i = 0; i < num_jobs; i++) {
-    jobs[i].ans = &ans;
-    pushTpool_batch(s7cfg->tpool, (task_t){.func = dl_up_task, .args = &jobs[i]}, i == num_jobs - 1);
-  }
-  join_task_ans(&ans);
-  STOP_MEAS_FULL_SLOT(&s7cfg->dl_up, s7cfg->slot_dir[slot], NR_DOWNLINK_SLOT);
+  parallel_step_start(&up.step, s7cfg->tpool, num_jobs, num_jobs, dl_up_task, dl_up_done, &up);
 }
 
 /* Gather xran (and M-plane) configuration; xran is initialized later by trx_oran_start() */
@@ -304,7 +317,7 @@ static oran_eth_state_t *oran_fhi72_configure(split7_config_t *s7cfg)
 
 typedef struct {
   fhi72_transport_t *transport;
-  PHY_VARS_gNB *gNB; // for prach_ru_queue/prach_l1rx_queue/ru_push_tx_job
+  PHY_VARS_gNB *gNB; // for prach_ru_queue/prach_l1rx_queue/gNB_push_tx_job
   oran_eth_state_t *eth;
 } split7_thread_arg_t;
 
@@ -450,7 +463,8 @@ static void *split7_thread(void *param)
     int slot_tx = (slot + s7cfg->sl_ahead) % s7cfg->slots_per_frame;
 
     // no timestamp as 7.2 is a frequency domain interface
-    ru_push_tx_job(gNB, frame_tx, slot_tx, frame, slot, 0);
+    if (!gNB_push_tx_job(gNB, frame_tx, slot_tx, frame, slot, 0))
+      break; // L1 stopped
   }
 
   trx_oran_stop(eth);

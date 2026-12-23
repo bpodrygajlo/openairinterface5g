@@ -322,6 +322,7 @@ int stop_L1(module_id_t gnb_id)
   }
 
   for (int inst = 0; inst < RC.nb_nr_L1_inst; inst++) {
+    free_gNB_jobs(RC.gNB[inst]);
     phy_free_nr_gNB(RC.gNB[inst]);
     free_config_request(&RC.gNB[inst]->gNB_config);
   }

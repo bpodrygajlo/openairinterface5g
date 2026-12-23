@@ -48,7 +48,9 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB,
                                  int prb_mask_words);
 void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa, const c16_t *txdataF, int nbins);
 void nr_fep_tp(RU_t *ru, int slot);
-void nr_feptx_tp(RU_t *ru, int frame_tx, int slot);
+/// OFDM modulation of a DL slot in the thread pool of the RU, without waiting. done is called once at the end, from any
+/// thread, possibly before this returns. One slot at a time.
+void nr_feptx_start(RU_t *ru, int slot, void (*done)(void *done_arg), void *done_arg);
 void feptx_prec(RU_t *ru,int frame_tx,int tti_tx);
 void nr_phy_init_RU(RU_t *ru);
 void nr_phy_free_RU(RU_t *ru);

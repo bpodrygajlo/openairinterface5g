@@ -39,6 +39,7 @@ typedef struct job_runner_s {
   int num_free;
   void **free_resources;
   int max_parked;
+  bool stopped;
   int num_parked;
   /// jobs not taken
   uint64_t num_refused;
@@ -51,8 +52,10 @@ void job_runner_init(job_runner_t *runner, tpool_t *tpool, int num_resources, vo
 /// Priority of the jobs submitted from now on, TPOOL_PRIO_NORMAL by default
 void job_runner_set_prio(job_runner_t *runner, tpool_prio_t prio);
 void job_runner_free(job_runner_t *runner);
-/// Starts job with a free resource, or parks it. Returns false if max_parked jobs are parked already: the job stays
-/// with the caller, its run() and release() are not called.
+/// Refuses the jobs submitted from now on, and waits for the end of the others
+void job_runner_stop(job_runner_t *runner);
+/// Starts job with a free resource, or parks it. Returns false if max_parked jobs are parked already, or after
+/// job_runner_stop(): the job stays with the caller, its run() and release() are not called.
 bool job_runner_submit(job_runner_t *runner, job_t *job);
 /// Waits for the end of every submitted job
 void job_runner_wait_idle(job_runner_t *runner);

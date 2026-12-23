@@ -79,7 +79,9 @@ typedef struct split7_config {
 typedef struct fhi72_transport_s {
   split7_config_t s7cfg;
   pthread_t pthread;
-  void (*dl_up)(split7_config_t *s7cfg, c16_t **txdataF, int frame, int slot);
+  /// sends the DL U-plane of a slot, without waiting: done is called once at the end, from any thread, possibly before it
+  /// returns. One slot at a time.
+  void (*dl_up)(split7_config_t *s7cfg, c16_t **txdataF, int frame, int slot, void (*done)(void *done_arg), void *done_arg);
   void (*cp)(split7_config_t *s7cfg, uint16_t **beam_id, int frame, int slot);
 } fhi72_transport_t;
 

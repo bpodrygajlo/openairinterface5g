@@ -440,7 +440,6 @@ int main(int argc, char **argv)
 
   /* ── 7. Init thread pool ── */
   initNamedTpool(gNBthreads, &gNB->threadPool, true, "gNB-tpool");
-  initNotifiedFIFO(&gNB->L1_tx_out);
 
   /* ── 8. Allocate sched response ── */
   NR_Sched_Rsp_t *sched_rsp = calloc(1, sizeof(*sched_rsp));

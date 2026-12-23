@@ -2299,7 +2299,7 @@ void oai_subframe_ind(uint16_t sfn, uint16_t sf) {
 }
 
 #define SLOT_DURATION 800 // in microseconds
-static void maybe_slow_down_pnf(int mu)
+void pnf_rfsim_slow_down(int mu)
 {
   /* uses a usleep to wait for approximately the same time period (300 us) */
   static struct timespec last_execution = {0};
@@ -2320,14 +2320,6 @@ int handle_nr_slot_ind(const nfapi_nr_slot_indication_scf_t *ind, NR_Sched_Rsp_t
   nfapi_pnf_p7_config_t *config = p7_config_g;
   pnf_p7_t *_this = (pnf_p7_t *)(config);
   int mu = _this->mu;
-
-  if (IS_SOFTMODEM_RFSIM) {
-    // RFsim can run faster than realtime. However, we need to give the VNF
-    // some time to send an answer, so the PNF can run faster than realtime,
-    // but it should not too much. This function will "maybe" slow down, up to
-    // a slot length
-    maybe_slow_down_pnf(mu);
-  }
 
     //send VNF slot indication, which is aligned with TX thread, so that it can call the scheduler
     //we give four additional slots (2ms) which should be enough time for the VNF to

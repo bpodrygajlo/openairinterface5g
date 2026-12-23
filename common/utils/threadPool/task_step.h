@@ -49,7 +49,7 @@ typedef struct {
 
 /// Runs run(arg, 0..num_items - 1) in at most num_tasks tasks, no more than the pool has workers, then done(arg) in the
 /// last one. The calling thread is one of them: done may be called before this returns. A task takes the next item when
-/// it is done with one, so items of different sizes are balanced.
+/// it is done with one, so items of different sizes are balanced. tpool NULL: all in the calling thread.
 void parallel_step_start(parallel_step_t *s,
                          tpool_t *tpool,
                          int num_items,

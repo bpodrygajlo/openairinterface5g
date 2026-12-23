@@ -157,6 +157,8 @@ static void test_refused(void)
   CHECK(released == 3, "%d jobs released", released);
   sem_post(&gate);
   CHECK(job_runner_submit(&runner, &jobs[3]), "job refused by an idle runner");
+  job_runner_stop(&runner);
+  CHECK(!job_runner_submit(&runner, &jobs[4]), "job taken by a stopped runner");
   job_runner_free(&runner);
   CHECK(released == 4, "%d jobs released", released);
   abortTpool(&tp);
