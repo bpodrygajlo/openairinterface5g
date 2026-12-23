@@ -57,7 +57,6 @@ typedef struct {
 typedef enum {
   NR_UE_UL_SCHED_ALL = 0, ///< nothing scheduled yet: the UL indication runs the whole UL scheduler
   NR_UE_UL_SCHED_PUSCH_DONE, ///< the PUSCH step scheduled the PUSCH: the UL indication schedules the rest
-  NR_UE_UL_SCHED_STOPPED, ///< the PUSCH step stopped the UL scheduling of the slot (RA triggered)
 } nr_ue_ul_sched_step_t;
 
 typedef struct {
@@ -83,6 +82,8 @@ typedef struct {
     nr_ue_ul_sched_step_t step;
     /// a BSR was sent in the PUSCH scheduled by the PUSCH step
     bool bsr_sent;
+    /// UL data was pending at the PUSCH step
+    bool ul_data_pending;
 } nr_uplink_indication_t;
 
 typedef struct {
