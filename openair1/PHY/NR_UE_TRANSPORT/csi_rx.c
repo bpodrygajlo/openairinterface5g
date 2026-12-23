@@ -154,9 +154,10 @@ static int nr_get_csi_rs_signal(const PHY_VARS_NR_UE *ue,
   }
 
   *rsrp = rsrp_sum / meas_count;
-  *rsrp_dBm = dB_fixed(*rsrp) + 30 - SQ15_SQUARED_NORM_FACTOR_DB
-              - ((int)openair0_cfg_g[ue->rf_map.card].rx_gain[0] - (int)openair0_cfg_g[ue->rf_map.card].rx_gain_offset[0])
-              - dB_fixed(fp->ofdm_symbol_size);
+  const int rsrp_per_re_dB_x10 = dB_fixed64_x10(*rsrp) - dB_fixed_x10(fp->ofdm_symbol_size);
+  const openair0_config_t *cfg = &openair0_cfg_g[ue->rf_map.card];
+  const int gain_dB = (int)cfg->rx_gain[0] - (int)cfg->rx_gain_offset[0];
+  *rsrp_dBm = lround(rsrp_per_re_dB_x10 / 10.0 + 30 - SQ15_SQUARED_NORM_FACTOR_DB - gain_dB);
 
   // no sample when the CSI-RS leaves no subcarrier free between its REs (row 9 fills the RB)
   *noise_power = n_count ? sum_nr2 / n_count - (sum_nr / n_count) * (sum_nr / n_count) + sum_ni2 / n_count
