@@ -10,12 +10,25 @@
 #include "phy_frame_config_nr.h"
 
 void nr_set_ssb_first_subcarrier(nfapi_nr_config_request_scf_t *cfg, NR_DL_FRAME_PARMS *fp);
+/// Generates the DL slot in the thread pool, without waiting. done is called once at the end, from any thread, possibly
+/// before this returns. The requests must stay valid until then. One slot at a time.
+void phy_procedures_gNB_TX_start(PHY_VARS_gNB *gNB,
+                                 const nfapi_nr_dl_tti_request_t *DL_req,
+                                 const nfapi_nr_tx_data_request_t *TX_req,
+                                 const nfapi_nr_ul_dci_request_t *UL_dci_req,
+                                 int frame,
+                                 int slot,
+                                 void (*done)(void *done_arg),
+                                 void *done_arg);
+/// As phy_procedures_gNB_TX_start(), but waits for the end: not in a task of the pool
 void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
                            const nfapi_nr_dl_tti_request_t *DL_req,
                            const nfapi_nr_tx_data_request_t *TX_req,
                            const nfapi_nr_ul_dci_request_t *UL_dci_req,
                            int frame,
                            int slot);
+/// T tracer output of txdataF, once the DL slot is generated
+void trace_dl_output_signal(const PHY_VARS_gNB *gNB, int frame, int slot);
 void nr_save_ul_tti_req(PHY_VARS_gNB *gNB, nfapi_nr_ul_tti_request_t *UL_tti_req);
 /* Fills the indications for UL slot frame_rx.slot_rx. The caller sets each indication's PDU list, with room for
  * MAX_NUM_NR_UCI_PDUS (UCI), MAX_UL_PDUS_PER_SLOT (CRC, RX data), and MAX_NUM_NR_SRS_PDUS (SRS, SRS ToA) entries. */

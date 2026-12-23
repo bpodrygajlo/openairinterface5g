@@ -1519,7 +1519,8 @@ int main(int argc, char **argv)
       printStatIndent2(&gNB->dlsch_pdsch_generation_stats,"DLSCH PDSCH Generation time");
       printStatIndent3(&gNB->dlsch_layer_clear_stats, "DLSCH tx_layers clear time");
       printStatIndent3(&gNB->dlsch_modulation_stats, "DLSCH scrambling+mod/lm time");
-      if (num_pdsch_symbols_per_thread == 0) {
+      // the time spent in all the tasks of a slot
+      if (gNB->dlsch_modulation_stats.trials > 0) {
         gNB->dlsch_resource_mapping_stats.trials = gNB->dlsch_modulation_stats.trials;
         if (gNB->dlsch_precoding_stats.trials > 0)
           printStatIndent3(&gNB->dlsch_resource_mapping_stats, "DLSCH Resource Mapping time");

@@ -81,16 +81,31 @@ NR_gNB_DLSCH_t new_gNB_dlsch(NR_DL_FRAME_PARMS *frame_parms, uint16_t N_RB)
   return (dlsch);
 }
 
-int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
-                      int n_dlsch,
-                      NR_gNB_DLSCH_t *dlsch_array,
-                      int frame,
-                      uint8_t slot,
-                      unsigned char *output)
+static void nr_dlsch_encoded(void *arg)
+{
+  nr_dlsch_encoding_t *encoding = arg;
+  PHY_VARS_gNB *gNB = encoding->gNB;
+  const nrLDPC_slot_encoding_parameters_t *p = &encoding->slot;
+  nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, p->frame, p->slot);
+  for (int i = 0; i < p->nb_TBs; i++)
+    for (int r = 0; r < p->TBs[i].C; r++)
+      MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_ldpc_encode_stats, &p->TBs[i].segments[r].ts_ldpc_encode, slot_type, NR_DOWNLINK_SLOT);
+  encoding->done(encoding->done_arg);
+}
+
+int nr_dlsch_encoding_start(PHY_VARS_gNB *gNB,
+                            nr_dlsch_encoding_t *encoding,
+                            int n_dlsch,
+                            NR_gNB_DLSCH_t *dlsch_array,
+                            int frame,
+                            uint8_t slot,
+                            unsigned char *output,
+                            void (*done)(void *done_arg),
+                            void *done_arg)
 {
   time_stats_t *dlsch_crc_stats = &gNB->dlsch_crc_stats;
-  nrLDPC_TB_encoding_parameters_t TBs[n_dlsch];
-  memset(TBs, 0, sizeof(TBs));
+  nrLDPC_TB_encoding_parameters_t tb_params[n_dlsch];
+  memset(tb_params, 0, sizeof(tb_params));
 
   int num_segments = 0;
   int B_tb[n_dlsch];
@@ -155,7 +170,7 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
     }
 
     stop_meas(dlsch_crc_stats);
-    nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[i];
+    nrLDPC_TB_encoding_parameters_t *TB_parameters = &tb_params[i];
 
     // The harq_pid is not unique among the active HARQ processes in the instance so we use i instead
     TB_parameters->harq_unique_pid = i;
@@ -179,11 +194,21 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
     num_segments += TB_parameters->C;
   }
 
-  nrLDPC_segment_encoding_parameters_t segments[num_segments];
-  memset(segments, 0, sizeof(segments));
+  // TB parameters, segment parameters, then the code blocks of all the TBs of the slot (K bits at most 8448)
+  const size_t tbs_size = ceil_mod(sizeof(tb_params), 64);
+  const size_t segments_size = ceil_mod(num_segments * sizeof(nrLDPC_segment_encoding_parameters_t), 64);
+#ifdef LDPC_CUDA
+  const size_t c_size = 0;
+#else
+  const size_t c_size = num_segments * (8448 / 8);
+#endif
+  uint8_t *input = scratch_buf_get(&encoding->input, tbs_size + segments_size + c_size);
+  nrLDPC_TB_encoding_parameters_t *TBs = (nrLDPC_TB_encoding_parameters_t *)input;
+  memcpy(TBs, tb_params, sizeof(tb_params));
+  nrLDPC_segment_encoding_parameters_t *segments = (nrLDPC_segment_encoding_parameters_t *)(input + tbs_size);
+  memset(segments, 0, segments_size);
 #ifndef LDPC_CUDA
-  // code blocks of all the TBs of the slot (K bits at most 8448), only used by the encoder below
-  uint8_t c_slot[num_segments][8448 / 8] __attribute__((aligned(32)));
+  uint8_t (*c_slot)[8448 / 8] = (uint8_t (*)[8448 / 8])(input + tbs_size + segments_size);
 #endif
   size_t segments_offset = 0;
   size_t dlsch_offset = 0;
@@ -266,20 +291,35 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
     dlsch_offset += ceil_mod(dlsch_size, 8 * 64);
   }
 
-  nrLDPC_slot_encoding_parameters_t slot_parameters = {.frame = frame,
+  encoding->gNB = gNB;
+  encoding->done = done;
+  encoding->done_arg = done_arg;
+  encoding->slot = (nrLDPC_slot_encoding_parameters_t){.frame = frame,
                                                        .slot = slot,
                                                        .nb_TBs = n_dlsch,
                                                        .threadPool = &gNB->threadPool,
-                                                       .TBs = TBs};
-  gNB->nrLDPC_coding_interface.nrLDPC_coding_encoder(&slot_parameters);
+                                                       .TBs = TBs,
+                                                       .done = nr_dlsch_encoded,
+                                                       .done_arg = encoding,
+                                                       .scratch = &encoding->ldpc};
+  return gNB->nrLDPC_coding_interface.nrLDPC_coding_encoder(&encoding->slot) == 0 ? 0 : -1;
+}
 
-  nr_slot_type_t slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
-  for (int i = 0; i < n_dlsch; i++) {
-    nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[i];
-    for (int r = 0; r < TB_parameters->C; r++) {
-      nrLDPC_segment_encoding_parameters_t *segment_parameters = &TB_parameters->segments[r];
-      MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_ldpc_encode_stats, &segment_parameters->ts_ldpc_encode, slot_type, NR_DOWNLINK_SLOT);
-    }
-  }
-  return 0;
+int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
+                      int n_dlsch,
+                      NR_gNB_DLSCH_t *dlsch_array,
+                      int frame,
+                      uint8_t slot,
+                      unsigned char *output)
+{
+  nr_dlsch_encoding_t encoding = {0};
+  task_ans_t ans;
+  init_task_ans(&ans, 1);
+  void (*done)(void *) = (void (*)(void *))completed_task_ans;
+  const int ret = nr_dlsch_encoding_start(gNB, &encoding, n_dlsch, dlsch_array, frame, slot, output, done, &ans);
+  if (ret == 0)
+    join_task_ans(&ans);
+  scratch_buf_free(&encoding.input);
+  scratch_buf_free(&encoding.ldpc);
+  return ret;
 }

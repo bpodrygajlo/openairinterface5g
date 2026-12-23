@@ -29,9 +29,11 @@
 #define L1_RX_THREAD_CORE                    "L1_rx_thread_core"
 #define L1_TX_THREAD_CORE                    "L1_tx_thread_core"
 #define L1_NUM_RX_SYM_PER_THREAD             "L1_num_rx_sym_per_thread"
-#define HLP_L1_NUM_RX_SYM_PER_THREAD         "number of symbols processed per PUSCH generation thread"
+#define HLP_L1_NUM_RX_SYM_PER_THREAD         "number of symbols processed per PUSCH reception task, 0: L1_re_per_task"
 #define L1_NUM_TX_SYM_PER_THREAD             "L1_num_tx_sym_per_thread"
-#define HLP_L1_NUM_TX_SYM_PER_THREAD         "number of symbols processed per PDSCH generation thread"
+#define HLP_L1_NUM_TX_SYM_PER_THREAD         "number of symbols processed per PDSCH generation task, 0: L1_re_per_task"
+#define L1_RE_PER_TASK                       "L1_re_per_task"
+#define HLP_L1_RE_PER_TASK                   "number of REs (times layers) processed per thread pool task, 0: 4096 with AVX512, else 2048"
 #define HLP_TP_SIZ "thread_pool_size paramter removed, please use --thread-pool"
 #define L1_TX_AMP_BACKOFF_dB                 "tx_amp_backoff_dB"
 #define HLP_L1TX_BO "Backoff from full-scale output at the L1 entity(frequency domain), ex. 12 would corresponding to 14-bit input level (6 dB/bit). Default 36 dBFS for OAI RU entity"
@@ -67,6 +69,7 @@
   {L1_TX_THREAD_CORE,                    NULL,       0,         .iptr=NULL,           .defintval=-1,              TYPE_INT,      0},         \
   {L1_NUM_RX_SYM_PER_THREAD,             HLP_L1_NUM_RX_SYM_PER_THREAD, 0, .iptr=NULL, .defintval=1,               TYPE_INT,      0},         \
   {L1_NUM_TX_SYM_PER_THREAD,             HLP_L1_NUM_TX_SYM_PER_THREAD, 0, .iptr=NULL, .defintval=0,               TYPE_INT,      0},         \
+  {L1_RE_PER_TASK,                       HLP_L1_RE_PER_TASK, 0, .uptr=NULL,           .defuintval=0,              TYPE_UINT,     0},         \
   {L1_TX_AMP_BACKOFF_dB,                 HLP_L1TX_BO,0,         .uptr=NULL,           .defintval=36,              TYPE_UINT,     0},         \
   {L1_PHASE_COMP,                        HLP_L1_PHASE_COMP,PARAMFLAG_BOOL, .uptr=NULL,.defintval=1,               TYPE_UINT,     0},         \
   {L1_NUM_ANTENNAS_PER_THREAD,           HLP_NUM_ARX,0,         .uptr=NULL,           .defintval=1,               TYPE_UINT,     0},         \

@@ -404,6 +404,8 @@ typedef struct PHY_VARS_gNB_s {
   nr_prach_rb_mask_t prach_rb_mask[NR_PRACH_RB_MASK_SLOTS];
   // TODO: can we remove c from NR_gNB_DLSCH_t and put it on the stack?
   NR_gNB_DLSCH_t *dlsch;
+  /// PDSCH generation of the TX slot in progress
+  struct nr_pdsch_tx_s *pdsch_tx;
   NR_gNB_PUSCH *pusch_vars;
   /// LLRs of all the PUSCH of the slot being processed, sliced per PUSCH: a stack array of
   /// phy_procedures_gNB_uespec_RX(), sized by the PUSCH of the slot, NULL out of it; or a buffer allocated by
@@ -507,6 +509,9 @@ typedef struct PHY_VARS_gNB_s {
   notifiedFIFO_t L1_tx_out;
   notifiedFIFO_t L1_rx_out;
   tpool_t threadPool;
+  /// REs per task of the PDSCH and PUSCH processing, 0: NR_RE_PER_TASK
+  int re_per_task;
+  /// overrides re_per_task when > 0
   int num_pusch_symbols_per_thread;
   int num_pdsch_symbols_per_thread;
   int dmrs_num_antennas_per_thread;
@@ -516,6 +521,11 @@ typedef struct PHY_VARS_gNB_s {
   int L1_tx_thread_core;
   void *scopeData;
 } PHY_VARS_gNB;
+
+static inline int nr_gNB_re_per_task(const PHY_VARS_gNB *gNB)
+{
+  return gNB->re_per_task > 0 ? gNB->re_per_task : NR_RE_PER_TASK;
+}
 
 struct puschSymbolReqId {
   uint16_t ulsch_id;

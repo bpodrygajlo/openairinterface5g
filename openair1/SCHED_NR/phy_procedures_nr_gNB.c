@@ -467,11 +467,41 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
                            int frame,
                            int slot)
 {
+  task_ans_t ans;
+  init_task_ans(&ans, 1);
+  phy_procedures_gNB_TX_start(gNB, DL_req, TX_req, UL_dci_req, frame, slot, (void (*)(void *))completed_task_ans, &ans);
+  join_task_ans(&ans);
+  trace_dl_output_signal(gNB, frame, slot);
+}
+
+void trace_dl_output_signal(const PHY_VARS_gNB *gNB, int frame, int slot)
+{
+  for (int aa = 0; aa < gNB->common_vars.num_tx_bb; aa++) {
+    T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
+      T_INT(0),
+      T_INT(frame),
+      T_INT(slot),
+      T_INT(aa),
+      T_BUFFER(gNB->common_vars.txdataF[aa], gNB->frame_parms.samples_per_slot_wCP * sizeof(int32_t)));
+  }
+}
+
+void phy_procedures_gNB_TX_start(PHY_VARS_gNB *gNB,
+                                 const nfapi_nr_dl_tti_request_t *DL_req,
+                                 const nfapi_nr_tx_data_request_t *TX_req,
+                                 const nfapi_nr_ul_dci_request_t *UL_dci_req,
+                                 int frame,
+                                 int slot,
+                                 void (*done)(void *done_arg),
+                                 void *done_arg)
+{
   const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
   nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
 
-  if ((cfg->cell_config.frame_duplex_type.value == TDD) && (nr_slot_select(cfg,frame,slot) == NR_UPLINK_SLOT))
+  if ((cfg->cell_config.frame_duplex_type.value == TDD) && (nr_slot_select(cfg,frame,slot) == NR_UPLINK_SLOT)) {
+    done(done_arg);
     return;
+  }
 
   const int prb_mask_words = (fp->N_RB_DL + 63) >> 6;
 
@@ -540,16 +570,9 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
 
   if (num_pdsch > 0) {
     LOG_D(PHY, "PDSCH generation started (%d) in frame %d.%d\n", num_pdsch, frame, slot);
-    nr_generate_pdsch(gNB, num_pdsch, gNB->dlsch, frame, slot);
-  }
-
-  for (int aa = 0; aa < gNB->common_vars.num_tx_bb; aa++) {
-    T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
-      T_INT(0),
-      T_INT(frame),
-      T_INT(slot),
-      T_INT(aa),
-      T_BUFFER(gNB->common_vars.txdataF[aa], fp->samples_per_slot_wCP * sizeof(int32_t)));
+    nr_generate_pdsch_start(gNB, gNB->pdsch_tx, num_pdsch, gNB->dlsch, frame, slot, done, done_arg);
+  } else {
+    done(done_arg);
   }
 }
 

@@ -12,6 +12,7 @@
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
+#include "PHY/NR_TRANSPORT/nr_dlsch.h"
 #include "PHY/NR_ESTIMATION/nr_ul_estimation.h"
 #include "openair1/PHY/MODULATION/nr_modulation.h"
 #include "openair1/PHY/defs_RU.h"
@@ -414,6 +415,7 @@ static void init_DLSCH_struct(PHY_VARS_gNB *gNB)
   nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
   uint16_t grid_size = cfg->carrier_config.dl_grid_size[fp->numerology_index].value;
   gNB->dlsch = calloc(gNB->max_nb_pdsch, sizeof(*gNB->dlsch));
+  gNB->pdsch_tx = calloc_or_fail(1, sizeof(*gNB->pdsch_tx));
   for (int i = 0; i < gNB->max_nb_pdsch; i++) {
     LOG_D(PHY, "Allocating Transport Channel Buffers for DLSCH %d/%d\n", i, gNB->max_nb_pdsch);
     gNB->dlsch[i] = new_gNB_dlsch(fp, grid_size);
@@ -429,6 +431,8 @@ static void destroy_DLSCH_struct(const PHY_VARS_gNB *gNB)
     free_gNB_dlsch(&gNB->dlsch[i], grid_size, fp);
   }
   free(gNB->dlsch);
+  nr_pdsch_tx_free(gNB->pdsch_tx);
+  free(gNB->pdsch_tx);
 }
 
 void init_nr_transport(PHY_VARS_gNB *gNB)

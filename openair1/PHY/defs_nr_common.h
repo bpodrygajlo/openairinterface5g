@@ -17,6 +17,12 @@
 
 #define MAX_NUM_SUBCARRIER_SPACING 5
 #define NR_MAX_OFDM_SYMBOL_SIZE 8192
+/// REs (times layers) a thread pool task processes by default: long enough to be worth the wake-up of a worker
+#ifdef __AVX512BW__
+#define NR_RE_PER_TASK 4096
+#else
+#define NR_RE_PER_TASK 2048
+#endif
 #define NR_MAX_BLOCK_LENGTH 8448 // TS 38.212 §5.2.2: the maximum code block size is K_cb = 8448
 #define ONE_OVER_SQRT2_Q15 23170
 
