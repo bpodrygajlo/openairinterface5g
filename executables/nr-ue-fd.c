@@ -447,6 +447,7 @@ static void *UE_fd_thread(void *arg)
     if (ret != INT_MAX)
       shiftForNextFrame = ret;
 
+    ue_ta_procedures(UE, curMsg.proc.nr_slot_tx, curMsg.proc.frame_tx);
     // n-TimingAdvanceOffset arrives in SIB1, after sync: re-evaluate every slot like UE_thread().
     UE->N_TA_offset = determine_N_TA_offset(UE);
     const uint32_t new_ta = UE->N_TA_offset + UE->timing_advance + UE->timing_advance_ntn;

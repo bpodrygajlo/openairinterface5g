@@ -982,8 +982,7 @@ int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
         stop_meas(&UE->SL_UE_PHY_PARAMS.phy_proc_sl_rx);
       }
     }
-  } else
-    ue_ta_procedures(UE, proc->nr_slot_tx, proc->frame_tx);
+  }
 
   TracyCZoneEnd(ctx);
   return sampleShift;
@@ -1623,7 +1622,9 @@ void *UE_thread(void *arg)
 
     // a PRACH request resets the TA before asking for sending ahead: read with it
     const bool prach_ahead = __atomic_exchange_n(&UE->prach_vars[0]->ahead_wanted, false, __ATOMIC_ACQ_REL);
-    // but use current UE->timing_advance value to compute writeBlockSize
+    if (UE->sl_mode != SL_MODE2_SUPPORTED)
+      ue_ta_procedures(UE, curMsg.proc.nr_slot_tx, curMsg.proc.frame_tx);
+    // Use the timing advance of the TX slot to compute writeBlockSize: the next slot starts at the updated time
     int writeBlockSize = get_samples_per_slot((slot_nr + duration_rx_to_tx) % nb_slot_frame, fp) - iq_shift_to_apply;
     int new_timing_advance = UE->timing_advance + UE->timing_advance_ntn;
     if (new_timing_advance != timing_advance) {
