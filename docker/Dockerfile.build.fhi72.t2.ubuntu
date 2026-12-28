@@ -54,6 +54,7 @@ FROM ran-base AS ran-build-fhi72-t2
 RUN /bin/sh oaienv && \ 
     taskset -c 0-$(grep ^processor /proc/cpuinfo | wc -l) \
     cmake -B build/ -GNinja -DOAI_FHI72=ON \
+          -DOAI_RU_FRONTHAUL=ON -DOAI_FHI72_NATIVE=ON \
           -Dxran_LOCATION=/opt/phy/fhi_lib/lib \
           -DENABLE_LDPC_AAL=ON \
           -DCMAKE_C_FLAGS=-Werror -DCMAKE_CXX_FLAGS=-Werror && \

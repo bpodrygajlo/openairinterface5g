@@ -44,6 +44,7 @@ COPY ./docker/scripts/check-prach-io.sh ./check-prach-io.sh
 
 COPY --from=gnb-build \
     /oai-ran/build/liboai_transpro.so \
+    /oai-ran/build/libdu_fhlib_native.so \
     /oai-ran/build/libcoding.so \
     /oai-ran/build/libparams_libconfig.so \
     /oai-ran/build/libdfts.so \
@@ -64,6 +65,7 @@ RUN ldconfig && \
     ldd /opt/oai-gnb/bin/nr-softmodem && \
     echo "---- ldd on shared libraries ----" && \
     ldd /usr/local/lib/liboai_transpro.so \
+        /usr/local/lib/libdu_fhlib_native.so \
         /usr/local/lib/libcoding.so \
         /usr/local/lib/libparams_libconfig.so \
         /usr/local/lib/libdfts.so \
